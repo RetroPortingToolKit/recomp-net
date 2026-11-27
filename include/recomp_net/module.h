@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 #define RNET_MODULE_ABI_VERSION 1u
-#define RNET_MODULE_ABI_MINOR 2u /* rnet_rb_driver_start_with_snapshot_interval appended */
+#define RNET_MODULE_ABI_MINOR 3u /* 2: snapshot interval start; 3: experimental local rollback and telemetry */
 
 #define RNET_MODULE_FEATURE_ICE (1u << 0)      /* built with libjuice */
 #define RNET_MODULE_FEATURE_RBENGINE (1u << 1) /* exports rbe_* */
