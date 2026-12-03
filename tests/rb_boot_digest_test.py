@@ -25,7 +25,7 @@ def udp():
 
 
 def run(peer, name, slots=2, drops=0, mismatch=False, late=False, permanent=False,
-        interval=None, snapshot_env=(), expected_interval=1):
+        interval=None, snapshot_env=(), expected_interval=1, terminal=False):
     with tempfile.TemporaryDirectory(prefix='rnet-boot-') as temporary:
         folder = Path(temporary)
         selector = selectors.DefaultSelector()
@@ -56,7 +56,7 @@ def run(peer, name, slots=2, drops=0, mismatch=False, late=False, permanent=Fals
                 log = (folder / ('peer%d.log' % slot)).open('wb')
                 files.append(log)
                 command = [str(peer), str(slot), str(slots), bind, remote,
-                           str(addresses[0][1]), refusal, str(int(mismatch)), str(int(late)), str(folder)]
+                           str(addresses[0][1]), refusal, str(int(mismatch)), str(2 if terminal else int(late)), str(folder)]
                 if interval is not None:
                     command.append(str(interval))
                 processes.append(subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=log,
@@ -97,9 +97,12 @@ def run(peer, name, slots=2, drops=0, mismatch=False, late=False, permanent=Fals
                                 # Positive one-way loss: receiver 1 waits while
                                 # sender 0 has already accepted peer 1's hash.
                                 eligible = permanent or (sender == 0 and receiver == slots-1)
-                                if eligible and (permanent or dropped < drops):
+                                if not terminal and eligible and (permanent or dropped < drops):
                                     dropped += 1
                                     continue
+                            if terminal and tick == 219 and sender == 0 and receiver == 1 and dropped < drops:
+                                dropped += 1
+                                continue
                     forward.sendto(packet, destination)
             reports = []
             for slot, p in enumerate(processes):
@@ -121,6 +124,8 @@ def run(peer, name, slots=2, drops=0, mismatch=False, late=False, permanent=Fals
                            r['confirmed'] >= 215 and not r['desync'] and r['proof_seen']
                            for r in reports), (name, reports)
                 assert len({r['proof_digest'] for r in reports}) == 1, (name, reports)
+                if terminal:
+                    assert all(r['sim'] == 220 and r['confirmed'] == 219 for r in reports), (name, reports)
             if drops:
                 assert dropped == drops and requests > 0, (name, dropped, requests)
             if late:
@@ -156,6 +161,7 @@ def main():
              ('mismatch-after-loss', dict(drops=1, mismatch=True)), ('permanent-loss', dict(permanent=True)),
              ('three-seat-loss', dict(slots=3, drops=2)), ('four-seat-loss', dict(slots=4, drops=2)),
              ('retained-boot-digest', dict(late=True)),
+             ('terminal-commit-loss', dict(terminal=True, drops=3)),
              ('snapshot-default-four', dict(interval=4, expected_interval=4)),
              ('snapshot-default-zero', dict(interval=0)),
              ('snapshot-override', dict(interval=4, snapshot_env={'RNET_RB_SNAP_INTERVAL': '2'},
