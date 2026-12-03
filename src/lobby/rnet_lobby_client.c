@@ -141,6 +141,7 @@ typedef struct {
     int local_ready;
     int all_ready;
     int launch_pending;
+    int match_active;
     RNetLobbyMatchCaps match_caps;
     /* The server's need_mods refusal: what it says we are missing, and the
      * identity of the peer that could supply it. Kept rather than reduced to
@@ -1417,6 +1418,18 @@ static int room_relays_via_ice(void)
     return g_lc.match_caps.valid && g_lc.match_caps.relay_via_ice;
 }
 
+/* Keep the local view identical to caps_json_build's published transport.
+ * Engines supply the host-relay preference; relay_via is derived here. A
+ * zero from the engine must not tear down connected agents while the host
+ * waits for the server to echo its set_match_caps or start request. */
+static void remember_published_caps(const RNetLobbyMatchCaps *caps)
+{
+    if (!caps || !caps->valid) return;
+    g_lc.match_caps = *caps;
+    g_lc.match_caps.relay_via_ice =
+        caps->relay_host && g_relay_via_ice_pref && rnet_host_ice_available();
+}
+
 /* The waiting-room agents handed over at launch, until the engine takes them
  * (or the room / launch is abandoned). Kept apart from g_lc: a launch that
  * fails must still be able to say why after the lobby state is reset. */
@@ -1473,7 +1486,7 @@ static void host_ice_step(void)
     v.is_host = g_lc.is_host ? 1 : 0;
     v.local_slot = local_member_slot();
     v.active = rnet_lobby_connected() && g_lc.in_lobby && !g_lc.launch_pending &&
-               !g_lc.join.local_is_spectator && room_relays_via_ice() &&
+               !g_lc.match_active && !g_lc.join.local_is_spectator && room_relays_via_ice() &&
                v.local_slot >= 0;
     if (v.active) {
         if (v.is_host) {
@@ -2305,7 +2318,7 @@ static void fill_peer_bind_from_join(void)
     const int force_relay = !j->transport_host && using_server_input_relay(j);
     memset(j->bind_hostport, 0, sizeof(j->bind_hostport));
     memset(j->peer_hostport, 0, sizeof(j->peer_hostport));
-    if (j->transport_ice_hub) {
+    if (j->transport_ice_hub || j->transport_ice_pair) {
         /* Nothing to bind or dial: the agents are already connected. Kept
          * non-empty so a legacy consumer's "usable bind" check passes. */
         strncpy(j->bind_hostport, "0.0.0.0:0", sizeof(j->bind_hostport) - 1);
@@ -2794,6 +2807,8 @@ static void handle_server_json(const char *json)
         g_lc.is_host = 1;
         g_lc.join.ok = 1;
         g_lc.launch_pending = 0;
+        g_lc.join.transport_ice_hub = g_lc.join.transport_ice_pair = 0;
+        g_lc.match_active = 0;
         g_lc.all_ready = 0;
         member_rtt_clear();
         json_get_str(json, "lobby_id", g_lc.join.lobby_id, sizeof(g_lc.join.lobby_id));
@@ -2855,6 +2870,8 @@ static void handle_server_json(const char *json)
         g_lc.is_host = 0;
         g_lc.join.ok = 1;
         g_lc.launch_pending = 0;
+        g_lc.join.transport_ice_hub = g_lc.join.transport_ice_pair = 0;
+        g_lc.match_active = 0;
         g_lc.all_ready = 0;
         member_rtt_clear();
         json_get_str(json, "lobby_id", g_lc.join.lobby_id, sizeof(g_lc.join.lobby_id));
@@ -2960,6 +2977,8 @@ static void handle_server_json(const char *json)
         }
         g_lc.join.transport_ice_hub =
             (g_lc.join.transport_host && g_lc.match_caps.relay_via_ice) ? 1 : 0;
+        g_lc.join.transport_ice_pair =
+            g_launch_named_ice && g_lc.match_caps.relay_via_ice;
         if (relay_endpoint[0] && endpoint_has_usable_port(relay_endpoint)) {
             strncpy(g_lc.join.host_endpoint, relay_endpoint,
                     sizeof(g_lc.join.host_endpoint) - 1);
@@ -2991,7 +3010,7 @@ static void handle_server_json(const char *json)
         parse_slots_array(json);
         /* Guest must know the host. Host may leave peer empty to learn the
          * guest from the first UDP packet (LAN / legacy guest_bind :0). */
-        if (g_lc.join.transport_ice_hub) {
+        if (g_lc.join.transport_ice_hub || g_lc.join.transport_ice_pair) {
             /* No endpoints: the match rides the agents already connected in
              * the waiting room. Capture them NOW, before the next pump's view
              * (launch_pending) tears them down; the engine takes them. */
@@ -4001,7 +4020,7 @@ int rnet_lobby_create(const char *name, const char *game_name,
     strncpy(g_lc.my_bind, host_bind && host_bind[0] ? host_bind : "0.0.0.0:7777",
             sizeof(g_lc.my_bind) - 1);
     g_lc.join.last_error[0] = '\0';
-    if (match_caps && match_caps->valid) g_lc.match_caps = *match_caps;
+    remember_published_caps(match_caps);
     caps_json_build(caps_json, sizeof(caps_json), match_caps, "create");
     json_escape(name && name[0] ? name : "Lobby", name_esc, sizeof(name_esc));
     json_escape(gn, gn_esc, sizeof(gn_esc));
@@ -4098,6 +4117,8 @@ int rnet_lobby_join(const char *lobby_id, const char *password, const char *gues
 
 int rnet_lobby_leave(void)
 {
+    g_lc.match_active = 0;
+    g_lc.join.transport_ice_hub = g_lc.join.transport_ice_pair = 0;
     host_relay_leave(); /* unmap the router, close the port, forget reports */
     ice_launch_discard();
     g_il.error[0] = '\0';
@@ -4214,7 +4235,7 @@ int rnet_lobby_set_match_caps(const RNetLobbyMatchCaps *caps)
     int n;
     if (!rnet_lobby_connected() || !g_lc.in_lobby || !g_lc.is_host || !caps || !caps->valid)
         return -1;
-    g_lc.match_caps = *caps;
+    remember_published_caps(caps);
     caps_json_build(caps_json, sizeof(caps_json), caps, "set_match_caps");
     n = snprintf(msg, sizeof(msg), "{\"op\":\"set_match_caps\"%s}", caps_json);
     if (n < 0 || (size_t)n >= sizeof(msg)) return -1;
@@ -4911,7 +4932,7 @@ int rnet_lobby_request_start(const RNetLobbyMatchCaps *match_caps)
                 who[0] ? who : "a player");
         return -1;
     }
-    if (match_caps && match_caps->valid) g_lc.match_caps = *match_caps;
+    remember_published_caps(match_caps);
     caps_json_build(caps_json, sizeof(caps_json), match_caps, "start");
     n = snprintf(msg, sizeof(msg), "{\"op\":\"start\"%s}", caps_json);
     if (n < 0 || (size_t)n >= sizeof(msg)) return -1;
@@ -4928,6 +4949,11 @@ int rnet_lobby_launch_pending(void)
 void rnet_lobby_clear_launch_pending(void)
 {
     g_lc.launch_pending = 0;
+}
+
+void rnet_lobby_set_match_active(int active)
+{
+    g_lc.match_active = active != 0;
 }
 
 void rnet_lobby_clear_last_error(void)
@@ -5039,7 +5065,8 @@ int rnet_lobby_try_fill_launch(RNetLobbyJoinInfo *out)
         return 0;
     /* Guests need a concrete host peer. Host may leave peer empty so transport
      * learns the guest from the first UDP packet. */
-    if (join->local_slot != 0 && !join->peer_hostport[0] && !join->transport_ice_hub)
+    if (join->local_slot != 0 && !join->peer_hostport[0] &&
+        !join->transport_ice_hub && !join->transport_ice_pair)
         return 0;
     *out = *join;
     return 1;

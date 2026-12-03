@@ -227,6 +227,9 @@ typedef struct RNetRbDriverConfig
      * would have passed them. Appended last so a zeroed config keeps the old
      * behaviour. */
     uint16_t inject_flip_bits;
+    /* All button/axis bits are exact digital input; no analog deadbands.
+     * The host must include this session-fixed choice in its input contract. */
+    uint8_t strict_inputs;
 } RNetRbDriverConfig;
 
 typedef struct RNetRbDriver RNetRbDriver;
@@ -236,7 +239,9 @@ void rnet_rb_driver_destroy(RNetRbDriver *d);
 
 /* Identity and mod set are properties of the PROCESS, not of a match: they
  * survive start()'s cold reset. Set them before start(). Fingerprints are
- * opaque and compared for equality; 0 = not supplied. */
+ * opaque and compared for equality. Supply 0 for an unused fingerprint.
+ * A driver that supplies an identity waits for every occupied peer before
+ * the first simulated tick. */
 void rnet_rb_driver_set_identity(RNetRbDriver *d, uint32_t build_fp, uint32_t content_fp);
 void rnet_rb_driver_set_modset(RNetRbDriver *d, const char *text, RNetRbModSetCheckFn check,
                                RNetRbModSetAdoptFn adopt);
@@ -248,6 +253,13 @@ void rnet_rb_driver_set_modset(RNetRbDriver *d, const char *text, RNetRbModSetCh
  * seat. Returns 1 on success; 0 with a logged reason otherwise.
  */
 int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const RNetRbHost *host);
+
+/* Start with a consumer-selected default snapshot interval in ticks.
+ * Zero selects the standard default of one tick. Values 1..16 are valid.
+ * SNAP_INTERVAL overrides this default through the existing environment
+ * lookup and range checks. */
+int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDriverConfig *cfg,
+                                                const RNetRbHost *host, uint32_t default_interval);
 void rnet_rb_driver_shutdown(RNetRbDriver *d);
 
 /*
@@ -337,6 +349,12 @@ void rnet_rb_driver_set_hold(RNetRbDriver *d, uint32_t tick);
 void rnet_rb_driver_clear_hold(RNetRbDriver *d);
 int rnet_rb_driver_hold_settled(const RNetRbDriver *d);
 
+/* The host resumed traffic with the same negotiated peers after suspending
+ * admission. Retry the outstanding exchange with a fresh timeout. This
+ * changes no seats, snapshots or agreed input rows. */
+#define RNET_RB_HAS_PEER_RECONNECTED 1
+void rnet_rb_driver_peer_reconnected(RNetRbDriver *d);
+
 /* Diagnostics. */
 uint32_t rnet_rb_driver_sim_tick(const RNetRbDriver *d);
 uint32_t rnet_rb_driver_episode_count(const RNetRbDriver *d);
@@ -349,6 +367,14 @@ uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d);
 /* Digest-agreed watermark, and how far the local sim runs past it. */
 uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d);
 uint32_t rnet_rb_driver_confirmed_remaining(const RNetRbDriver *d);
+/* Return 1 and optionally write the exact post-tick digest when every
+ * occupied remote seat has agreed to that retained revision and no input
+ * correction is pending through that tick. This is stricter than the
+ * confirmation watermark, which can advance across discarded history.
+ * On failure, leave the output untouched. */
+#define RNET_RB_HAS_CONFIRMED_DIGEST 1
+int rnet_rb_driver_confirmed_digest(const RNetRbDriver *d, uint32_t tick,
+                                    uint32_t *digest);
 int rnet_rb_driver_episode_active(const RNetRbDriver *d);
 /* Bounded snapshot for a stalled match report. */
 void rnet_rb_driver_debug_state(const RNetRbDriver *d, char *out, size_t cap);

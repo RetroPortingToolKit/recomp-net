@@ -213,6 +213,22 @@ static void scenario_a(void)
     host_room(UPDATE2);
     check(room_relays_via_ice(), "A: the room runs over ICE");
     check(both_connected(), "A: both guests connected through the lobby's signal handler");
+    {
+        RNetLobbyMatchCaps caps = g_lc.match_caps;
+        RNetHostIceStatus hs;
+        caps.relay_host = 1;
+        caps.relay_via_ice = 0; /* engine input, before the server echo */
+        rnet_lobby_set_relay_via_ice(1);
+        check(rnet_lobby_set_match_caps(&caps) == 0, "A: host publishes engine caps");
+        step(2);
+        rnet_host_ice_status(g_host_ice, &hs);
+        check(hs.completed == 2, "A: caps publication preserves connected agents before echo");
+        for (i = 0; i < g_lc.member_count; ++i) g_lc.members[i].ready = 1;
+        check(rnet_lobby_request_start(&caps) == 0, "A: host requests start");
+        step(2);
+        rnet_host_ice_status(g_host_ice, &hs);
+        check(hs.completed == 2, "A: start preserves connected agents before launch");
+    }
     handle_server_json(LAUNCH2);
     check(rnet_lobby_launch_pending() == 1, "A: launch pending");
     check(rnet_lobby_try_fill_launch(&ji) == 1 && ji.transport_ice_hub == 1 && ji.transport_host == 1,
@@ -226,6 +242,14 @@ static void scenario_a(void)
           seats[0].agent && seats[1].agent, "A: seats carry lobby slot, player id, agent");
     check(rnet_lobby_ice_take_hub(seats, RNET_HOST_ICE_MAX_PEERS) == -1, "A: a handover is taken once");
     if (n != 2) return;
+    rnet_lobby_set_match_active(1);
+    rnet_lobby_clear_launch_pending();
+    step(2);
+    {
+        RNetHostIceStatus hs;
+        rnet_host_ice_status(g_host_ice, &hs);
+        check(hs.peer_count == 0, "A: lobby pumping during the match creates no replacement agents");
+    }
     ss[0] = mk_session(0); ss[1] = mk_session(1); ss[2] = mk_session(2);
     adopt[0].slot = seats[0].lobby_slot; adopt[0].agent = seats[0].agent;
     adopt[1].slot = seats[1].lobby_slot; adopt[1].agent = seats[1].agent;
@@ -255,6 +279,7 @@ static void scenario_a(void)
     }
     check(ok, "A: a datagram from guest 1 reaches guest 2 through the host hub");
     for (k = 0; k < 3; ++k) rnet_session_destroy(ss[k]);
+    rnet_lobby_set_match_active(0);
 }
 
 static void scenario_b(void)
@@ -278,6 +303,40 @@ static void scenario_b(void)
     check(rnet_lobby_ice_take_hub(seats, RNET_HOST_ICE_MAX_PEERS) == -1, "B: no smaller room is handed over");
 }
 
+static void scenario_pair(void)
+{
+    static const char *update =
+        "{\"op\":\"lobby_update\",\"host_player_id\":\"h\",\"player_count\":2,\"max_slots\":2,"
+        "\"match_caps\":{\"v\":1,\"relay\":\"host\",\"relay_via\":\"ice\"},"
+        "\"slots\":[{\"slot\":0,\"player_id\":\"h\"},{\"slot\":1,\"player_id\":\"g1\"}]}";
+    static const char *launch =
+        "{\"op\":\"launch\",\"transport\":\"ice\",\"player_count\":2,\"max_slots\":2,"
+        "\"host_endpoint\":\"203.0.113.1:7777\",\"guest_endpoint\":\"198.51.100.1:7778\","
+        "\"match_caps\":{\"v\":1,\"relay\":\"host\",\"relay_via\":\"ice\"},"
+        "\"slots\":[{\"slot\":0,\"player_id\":\"h\"},{\"slot\":1,\"player_id\":\"g1\"}]}";
+    RNetLobbyIceSeat seats[RNET_HOST_ICE_MAX_PEERS];
+    RNetLobbyJoinInfo ji = {0};
+    int i, connected = 0, n;
+    printf("--- C: two-player ICE launch uses the connected pair ---\n");
+    host_room(update);
+    for (i = 0; i < 6000 && !connected; ++i) {
+        RNetHostIceStatus hs, gs;
+        step(1);
+        rnet_host_ice_status(g_host_ice, &hs);
+        rnet_host_ice_status(g_guest[1], &gs);
+        connected = hs.completed == 1 && gs.completed == 1;
+    }
+    check(connected, "C: waiting-room pair is connected");
+    handle_server_json(launch);
+    check(rnet_lobby_try_fill_launch(&ji) && ji.transport_ice_pair && !ji.transport_ice_hub,
+          "C: launch records peer ICE instead of UDP");
+    check(!strcmp(ji.bind_hostport, "0.0.0.0:0") && !ji.peer_hostport[0],
+          "C: advertised endpoints are not treated as UDP match addresses");
+    n = rnet_lobby_ice_take_hub(seats, RNET_HOST_ICE_MAX_PEERS);
+    check(n == 1 && seats[0].lobby_slot == 1, "C: host receives exactly the connected guest agent");
+    if (n > 0) rnet_host_ice_destroy_agent(seats[0].agent);
+}
+
 int main(void)
 {
     rnet_os_startup();
@@ -285,6 +344,7 @@ int main(void)
     setenv("RNET_HOST_ICE_NO_STUN", "1", 1);
     scenario_a();
     scenario_b();
+    scenario_pair();
     rnet_host_ice_destroy(&g_host_ice);
     if (g_failures) { printf("lobby_ice_launch_test: %d FAILURE(S)\n", g_failures); return 1; }
     printf("lobby_ice_launch_test: ok\n");

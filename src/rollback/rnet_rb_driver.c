@@ -93,6 +93,7 @@ struct RNetRbDriver {
      * snapshot, so it is buffered until ours exists. */
     RNetRbDigestParts local_base;
     int              local_base_valid;
+    int              baseline_waiting_logged;
     uint32_t         peer_base_mask;
     RNetRbDigestParts peer_base[RB_MAX_SLOTS];
     uint32_t         cooldown_until_tick;
@@ -166,6 +167,7 @@ struct RNetRbDriver {
     struct {
         uint32_t epoch, mismatch, load, frontier;
         int      slot;
+        uint8_t  flags;
     } nacked[RB_NACKED];                  /* BEGINs refused, a ring */
     uint32_t nacked_n;
     uint32_t rtt_ema_ms;
@@ -190,6 +192,7 @@ struct RNetRbDriver {
     uint8_t  ident_sent;
     uint8_t  ident_owed;         /* a peer repeated its IDENT: it may lack ours */
     uint32_t ident_sent_ms;
+    uint32_t ident_hold_since_ms;
     /* Per peer seat, like the chains they watch. */
     uint32_t chain_fork_tick[RB_MAX_SLOTS];    /* last frame-commit fork reported */
     uint32_t chain_pending_tick[RB_MAX_SLOTS]; /* mismatch under observation, 0 = none */
@@ -220,6 +223,8 @@ struct RNetRbDriver {
     uint32_t owed_tick[RNET_INPUT_HIST_DEPTH];
     int8_t   owed_slot[RNET_INPUT_HIST_DEPTH];   /* -1 = none owed */
     uint32_t owed_retry_after;   /* sim tick before which no retry is tried */
+    uint32_t prefix_load_cap;    /* peer's unsettled prefix: load <= this tick */
+    uint8_t prefix_load_cap_valid;
 
     /* Live-tip restore. Loading the baseline rewinds the engine; an abort
      * after that (baseline fork, missing row) used to leave it on the load
@@ -660,6 +665,8 @@ static void rb_owed_reset(RNetRbDriver *d)
     memset(d->owed_tick, 0, sizeof(d->owed_tick));
     memset(d->owed_slot, -1, sizeof(d->owed_slot));
     d->owed_retry_after = 0u;
+    d->prefix_load_cap = 0u;
+    d->prefix_load_cap_valid = 0u;
 }
 
 static void rb_owed_mark(RNetRbDriver *d, uint32_t tick, int slot)
@@ -716,12 +723,76 @@ static int rb_snap_has(RNetRbDriver *d, uint32_t tick)
     return d->host.snap_has(d->host.ctx, tick) ? 1 : 0;
 }
 
+/* Reserve the abort backup before choosing or advertising a baseline. A
+ * full store can evict its oldest entry on this save; doing it only after
+ * sealing made an accepted load disappear immediately before replay.
+ * Sealing holds sim fixed, so replay can reuse this exact snapshot. */
+static int rb_reserve_tip(RNetRbDriver *d)
+{
+    return rb_snap_has(d, d->sim) || d->host.snap_save(d->host.ctx, d->sim);
+}
+
 static uint32_t rb_snap_oldest_or0(RNetRbDriver *d)
 {
     uint32_t oldest = 0u;
     if (!d->host.snap_oldest(d->host.ctx, &oldest))
         return 0u;
     return oldest;
+}
+
+/* A load snapshot depends on every input BEFORE its key. A real correction
+ * already owed is unsafe, but so is a prediction whose wire has not arrived:
+ * discovering that it was wrong during sealing is too late to compare the
+ * baseline. Preserve the row/owed marks; choose/refuse the load instead. */
+static void rb_promote_matching_prefix(RNetRbDriver *d, uint32_t before)
+{
+    RNetSession *s = rb_session(d);
+    uint32_t mask = rb_expect_mask(d), i;
+    uint32_t from = d->sim > RNET_INPUT_HIST_DEPTH
+                        ? d->sim - RNET_INPUT_HIST_DEPTH : 0u;
+    int slot;
+    if (!s) return;
+    /* BEGIN is drained before reconciliation. An owner row arriving in that
+     * same poll can settle an equal prediction without opening an episode.
+     * Leave differing or missing rows untouched: the prefix guard and normal
+     * correction logic still own them. */
+    for (slot = 0; slot < rb_slot_count(d); ++slot) {
+        if (!(mask & (1u << slot))) continue;
+        for (i = 0; i < RNET_INPUT_HIST_DEPTH; ++i) {
+            const RNetRbFrame *row = &d->ih.rows[slot][i];
+            RNetInputSample sample;
+            RNetRbFrame wire;
+            if (!row->is_valid || !row->is_predicted ||
+                row->tick < from || row->tick >= before) continue;
+            if (!rnet_session_peek_remote_input(s, slot,
+                    rnet_sched_wire_for_sim(row->tick), &sample) || !sample.valid) continue;
+            rb_row_from_sample(d, slot, row->tick, &sample, &wire);
+            if (rb_rows_equal(row, &wire)) rnet_ih_promote(&d->ih, slot, &wire);
+        }
+    }
+}
+
+static int rb_unsettled_before(RNetRbDriver *d, uint32_t load,
+                                uint32_t *tick, int *slot)
+{
+    uint32_t from = d->sim > RNET_INPUT_HIST_DEPTH
+                        ? d->sim - RNET_INPUT_HIST_DEPTH : 0u;
+    uint32_t first, owed;
+    int first_slot, owed_slot;
+    rb_promote_matching_prefix(d, load);
+    int found = rnet_ih_first_predicted(&d->ih, rb_expect_mask(d), from,
+                                        load, &first, &first_slot);
+    if (rb_owed_first(d, &owed, &owed_slot) && owed < load &&
+        (!found || owed < first)) {
+        first = owed;
+        first_slot = owed_slot;
+        found = 1;
+    }
+    if (found) {
+        *tick = first;
+        *slot = first_slot;
+    }
+    return found;
 }
 
 /* Deepest tick <= want that we still hold a snapshot for. Returns 0 and
@@ -1211,6 +1282,20 @@ static uint8_t rb_gate_pre_admit_hold(void *ctx, uint32_t sim, uint32_t wire,
             *tag_out = "modset_wait";
         return 1u;
     }
+    if (sim == 0u && d->stage == kRbIdle &&
+        (d->local_build_fp || d->local_content_fp) &&
+        (rb_expect_mask(d) & ~d->peer_ident_mask)) {
+        const uint32_t now = rb_now(d);
+        if (d->ident_hold_since_ms == 0u)
+            d->ident_hold_since_ms = now;
+        /* IDENT compares the immutable match before tick zero. The boot
+         * digest below needs that first tick to observe the initial state. */
+        if ((uint32_t)(now - d->ident_hold_since_ms) > RB_BOOT_DIGEST_TIMEOUT_MS)
+            rb_refuse(d, "startup_identity_missing");
+        if (tag_out)
+            *tag_out = "startup_identity_wait";
+        return 1u;
+    }
     if (sim == 1u && d->stage == kRbIdle && rb_boot_digest_gate(d)) {
         if (tag_out)
             *tag_out = "boot_digest_wait";
@@ -1542,6 +1627,13 @@ static const char *rb_host_missing(const RNetRbDriverConfig *cfg, const RNetRbHo
 
 int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const RNetRbHost *host)
 {
+    return rnet_rb_driver_start_with_snapshot_interval(d, cfg, host, 0);
+}
+
+int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDriverConfig *cfg,
+                                                const RNetRbHost *host, uint32_t default_interval)
+{
+    enum { SNAP_INTERVAL_MAX = 16 };
     RNetRbConfig rcfg;
     RNetRollbackVTable vt;
     int slots;
@@ -1610,6 +1702,11 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
                   "so there is no wire to run an episode over.\n");
         return 0;
     }
+    if (default_interval > SNAP_INTERVAL_MAX) {
+        rb_log(d, "RB start refused: default snapshot interval exceeds %d ticks\n",
+               SNAP_INTERVAL_MAX);
+        return 0;
+    }
     slots = rb_slot_count(d);
 
     /* Session-settled P (recomp-ui: P = 4 + D) when the host bound one;
@@ -1630,7 +1727,9 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
         }
         d->prediction_cap = rb_env_int(d, "PREDICTION", dflt, 1, 32);
     }
-    d->snap_interval = (uint32_t)rb_env_int(d, "SNAP_INTERVAL", 1, 1, 16);
+    d->snap_interval = (uint32_t)rb_env_int(d, "SNAP_INTERVAL",
+                                           default_interval ? (int)default_interval : 1,
+                                           1, SNAP_INTERVAL_MAX);
     d->seal_timeout_ms = (uint32_t)rb_env_int(d, "EPISODE_TIMEOUT_MS", 2000, 100, 30000);
     d->lockstep_ticks = (uint32_t)rb_env_int(d, "LOCKSTEP_TICKS",
                                              (int)RB_LOCKSTEP_TICKS_DEFAULT, 0, 600);
@@ -1682,6 +1781,7 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
     /* Seal completion waits on the same seats the episode FSM does
      * (rb_expect_mask): never on an empty seat of a sparse room. */
     rcfg.occupied_mask = d->cfg.occupied_mask;
+    rcfg.strict_inputs = d->cfg.strict_inputs;
     rcfg.tip_runway = (uint32_t)rb_env_int(d, "TIP_RUNWAY",
                                            RNET_RB_TIP_RUNWAY_DEFAULT, 0, 32);
     /* Keep the light-tip ceiling at the runway: a coalesced episode's depth
@@ -1888,6 +1988,7 @@ static void rb_episode_clear(RNetRbDriver *d)
     d->peer_post_mask = 0;
     d->peer_commit_mask = 0;
     d->local_base_valid = 0;
+    d->baseline_waiting_logged = 0;
     d->peer_base_mask = 0;
     memset(&d->corr, 0, sizeof(d->corr));
     if (d->rb)
@@ -2052,8 +2153,23 @@ static void rb_replay_finish(RNetRbDriver *d)
      * behind, and the chain stalled on a tick this replay had already fixed. */
     for (off = 0; off < RNET_RB_PEER_SEAL_MASK_BITS; ++off) {
         uint32_t t = d->corr.load_tick + off;
+        int slot;
         if (!(d->replay_dig_mask & (1ull << off)))
             continue;
+        /* This whole replay completed on owner-sealed rows. The host owns
+         * their promotion into input history (commit_promote_sealed only
+         * moves a watermark). Leaving old predictions here made a later
+         * prefix scan demand an already-replayed, now-expired snapshot.
+         * Do this only after full replay: an aborted partial replay restores
+         * the old tip and must retain its outstanding corrections. */
+        for (slot = 0; slot < rb_slot_count(d); ++slot) {
+            RNetRbFrame row;
+            if (rnet_rb_get_sealed_frame(d->rb, slot, t, &row) &&
+                row.is_valid && !row.is_predicted) {
+                rb_row_sanitize(d, slot, &row);
+                rnet_ih_promote(&d->ih, slot, &row);
+            }
+        }
         rb_hc_note_local(d, t, d->replay_dig[off]);
         if (s)
             rnet_session_send_rb_frame_commit(s, t, d->replay_dig[off]);
@@ -2094,9 +2210,9 @@ static int rb_run_replay(RNetRbDriver *d)
      * sim says it is (rb_restore_tip). Keyed like every snapshot: the state
      * BEFORE tick sim runs, which is the state now. */
     d->tip_tick = d->sim;
-    if (!d->host.snap_save(d->host.ctx, d->tip_tick)) {
+    if (!rb_snap_has(d, d->tip_tick)) {
         rb_episode_abort(d, RNET_RB_ABORT_CLASS_NO_SNAP,
-                         "could not save the live tip before the baseline load");
+                         "reserved live tip is missing before the baseline load");
         return 0;
     }
     if (!d->host.snap_load(d->host.ctx, d->corr.load_tick)) {
@@ -2171,6 +2287,9 @@ static void rb_commit_episode(RNetRbDriver *d)
      * failure path below, which is the only place it belongs.
      */
     rnet_rb_commit_promote_sealed(d->rb);
+    if (d->prefix_load_cap_valid && d->corr.load_tick <= d->prefix_load_cap &&
+        d->corr.target_tick >= d->prefix_load_cap)
+        d->prefix_load_cap_valid = 0u;
     /* Both peers just agreed on a replayed span, and the replay re-keyed the
      * store onto that timeline. Whatever was poisoned before is gone, so the
      * cap must lift — a ratchet that only ever tightens would walk the usable
@@ -2267,6 +2386,11 @@ static int rb_tip_extend(RNetRbDriver *d, uint32_t tick, int slot, int notify_pe
                   "covers it\n",
                (unsigned)d->corr.epoch_id, (unsigned)tick,
                (unsigned)d->tip_extends);
+        return 0;
+    }
+    if (!rb_reserve_tip(d)) {
+        rb_log(d, "RB tip-extend refused epoch=%u -- cannot reserve live tip %u\n",
+               (unsigned)d->corr.epoch_id, (unsigned)d->sim);
         return 0;
     }
     /* The replay re-runs from load, so we must still hold that snapshot, and
@@ -2393,8 +2517,9 @@ static int rb_cooldown_active(const RNetRbDriver *d)
 
 /* Refuse a peer's BEGIN, and remember that we did (see begin_resend_ms): a
  * repeat of that BEGIN means the NACK was lost, and it is sent again. */
-static void rb_nack_begin(RNetRbDriver *d, uint32_t epoch, uint32_t mismatch,
-                          uint32_t load, uint32_t frontier, int slot)
+static void rb_nack_begin_flags(RNetRbDriver *d, uint32_t epoch, uint32_t mismatch,
+                                uint32_t load, uint32_t frontier, int slot,
+                                uint8_t flags)
 {
     RNetSession *s = rb_session(d);
     uint32_t i = d->nacked_n++ % RB_NACKED;
@@ -2403,10 +2528,17 @@ static void rb_nack_begin(RNetRbDriver *d, uint32_t epoch, uint32_t mismatch,
     d->nacked[i].load = load;
     d->nacked[i].frontier = frontier;
     d->nacked[i].slot = slot;
+    d->nacked[i].flags = flags;
     if (s)
         rnet_session_send_rb_sync(s, epoch, mismatch, load, frontier,
                                   (rnet_u8)(slot < 0 ? 0 : slot),
-                                  RNET_RB_SYNC_OP_NACK, 0u);
+                                  RNET_RB_SYNC_OP_NACK, flags);
+}
+
+static void rb_nack_begin(RNetRbDriver *d, uint32_t epoch, uint32_t mismatch,
+                          uint32_t load, uint32_t frontier, int slot)
+{
+    rb_nack_begin_flags(d, epoch, mismatch, load, frontier, slot, 0u);
 }
 
 static void rb_send_nack(RNetRbDriver *d, uint32_t epoch, uint32_t mismatch,
@@ -2431,7 +2563,7 @@ static int rb_begin_repeat(RNetRbDriver *d, uint32_t epoch)
                                           d->nacked[i].load, d->nacked[i].frontier,
                                           (rnet_u8)(d->nacked[i].slot < 0 ? 0
                                                                           : d->nacked[i].slot),
-                                          RNET_RB_SYNC_OP_NACK, 0u);
+                                          RNET_RB_SYNC_OP_NACK, d->nacked[i].flags);
         return 1;
     }
     d->begin_seen[d->begin_seen_n++ % RB_BEGIN_SEEN] = epoch;
@@ -2480,8 +2612,30 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
         return 0;
     }
 
+    {
+        int at_tip = !as_initiator && peer_load == d->sim &&
+                     !rb_snap_has(d, peer_load);
+        if (!rb_reserve_tip(d)) {
+            rb_log(d, "RB %s refused epoch=%u -- cannot reserve live tip %u\n",
+                   as_initiator ? "episode" : "follow", (unsigned)peer_epoch,
+                   (unsigned)d->sim);
+            if (!as_initiator)
+                rb_send_nack(d, peer_epoch, mismatch_tick, peer_load, slot);
+            return 0;
+        }
+        if (at_tip) {
+            d->n_follow_at_tip++;
+            rb_log(d, "RB follow at our live tip epoch=%u load=%u -- the load "
+                      "snapshot is the live state; taken now\n",
+                   (unsigned)peer_epoch, (unsigned)peer_load);
+        }
+    }
+
     if (as_initiator) {
-        if (!rb_snap_floor(d, mismatch_tick, &load)) {
+        uint32_t want = mismatch_tick;
+        if (d->prefix_load_cap_valid && want > d->prefix_load_cap)
+            want = d->prefix_load_cap;
+        if (!rb_snap_floor(d, want, &load)) {
             /* No snapshot reaches back that far. Refusing is the honest
              * outcome — loading a different tick would resim a timeline
              * neither peer ran — but refusing SILENTLY is not: this path
@@ -2496,6 +2650,22 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
                    (unsigned)d->fork_cap);
             rnet_sched_note_mispredict(d->sim - mismatch_tick);
             return 0;
+        }
+        {
+            uint32_t earlier;
+            int earlier_slot;
+            if (rb_unsettled_before(d, load, &earlier, &earlier_slot)) {
+                if (!rb_snap_floor(d, earlier, &load)) {
+                    rb_log(d, "RB episode deferred mismatch=%u -- unresolved "
+                              "prefix tick=%u slot=%d has no snapshot\n",
+                           (unsigned)mismatch_tick, (unsigned)earlier, earlier_slot);
+                    return 0;
+                }
+                rb_log(d, "RB earlier baseline load=%u -- unresolved prefix "
+                          "tick=%u slot=%d before mismatch=%u\n",
+                       (unsigned)load, (unsigned)earlier, earlier_slot,
+                       (unsigned)mismatch_tick);
+            }
         }
         target = rnet_rb_suggest_target(d->rb, mismatch_tick, sim_tip);
         /* suggest_target adds tip_seal_slack (default 2) so the tick after the
@@ -2513,18 +2683,20 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
     } else {
         load = peer_load;
         target = peer_target;
-        /* The load tick is our live tip: we have simulated everything before
-         * it and nothing of it. A snapshot keyed T is the state BEFORE tick T
-         * runs, which is exactly the machine as it stands between two polls
-         * at sim == T -- the same state the live admit of T would have saved.
-         * Take it now instead of refusing (see defer_valid for what refusing
-         * cost). Never mid-replay: the machine is then not at sim. */
-        if (!rb_snap_has(d, load) && load == d->sim && !d->in_resim &&
-            d->host.snap_save(d->host.ctx, load)) {
-            d->n_follow_at_tip++;
-            rb_log(d, "RB follow at our live tip epoch=%u load=%u — the load "
-                      "snapshot is the live state; taken now\n",
-                   (unsigned)peer_epoch, (unsigned)load);
+        {
+            uint32_t earlier;
+            int earlier_slot;
+            if (rb_unsettled_before(d, load, &earlier, &earlier_slot)) {
+                rb_log(d, "RB follow refused epoch=%u span=%u..%u -- unresolved "
+                          "prefix tick=%u slot=%d; NACK at frontier=%u\n",
+                       (unsigned)peer_epoch, (unsigned)load, (unsigned)target,
+                       (unsigned)earlier, earlier_slot,
+                       (unsigned)(earlier ? earlier - 1u : 0u));
+                rb_nack_begin_flags(d, peer_epoch, mismatch_tick, load,
+                                    earlier, slot,
+                                    RNET_RB_SYNC_FLAG_PREFIX);
+                return 0;
+            }
         }
         if (!rb_snap_has(d, load)) {
             /* Every BEGIN we turn down has to be countable, or the two peers'
@@ -2536,26 +2708,6 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
                    (unsigned)rb_snap_oldest_or0(d), (unsigned)d->sim);
             rb_send_nack(d, peer_epoch, mismatch_tick, load, slot);
             return 0;
-        }
-        /* We still owe a correction BEFORE the load tick: our state at load is
-         * not the one the peer holds, so following can only end in a baseline
-         * fork -- the fork cap, lockstep and an abort, for a divergence we
-         * already know about. Refuse and let our own re-open cover it; the
-         * NACK carries a frontier below the owed tick. */
-        {
-            uint32_t owed_t;
-            int owed_slot;
-            if (rb_owed_first(d, &owed_t, &owed_slot) && owed_t < load) {
-                rb_log(d, "RB follow refused epoch=%u span=%u..%u — we owe a "
-                          "correction at tick=%u slot=%d before it; NACK at "
-                          "frontier=%u\n",
-                       (unsigned)peer_epoch, (unsigned)load, (unsigned)target,
-                       (unsigned)owed_t, owed_slot,
-                       (unsigned)(owed_t ? owed_t - 1u : 0u));
-                rb_nack_begin(d, peer_epoch, mismatch_tick, load,
-                              owed_t ? owed_t - 1u : 0u, slot);
-                return 0;
-            }
         }
         /* The published-input fallback in rb_vt_get_input_row covers the
          * ordinary case where the initiator is a few ticks ahead of us, but it
@@ -2956,6 +3108,37 @@ static void rb_on_peer_post(RNetRbDriver *d, int from, uint32_t epoch,
     d->answered_mask |= bit;
 }
 
+static void rb_on_nack(RNetRbDriver *d, uint32_t epoch, uint32_t c, uint8_t flags)
+{
+    if (d->stage != kRbIdle && epoch == d->corr.epoch_id) {
+        int prefix = (flags & RNET_RB_SYNC_FLAG_PREFIX) &&
+                     c < d->corr.load_tick;
+        if (prefix) {
+            if (!d->prefix_load_cap_valid || c < d->prefix_load_cap)
+                d->prefix_load_cap = c;
+            d->prefix_load_cap_valid = 1u;
+            /* A chain repair need not have an owed wire row, and a
+             * completed local replay may already have paid one. The
+             * peer still requires this repair from a safe prefix.
+             * Queue the original mismatch now rather than waiting
+             * for another misprediction to retry an expired cap. */
+            rb_owed_mark(d, d->corr.mismatch_tick, d->corr.slot);
+            rb_log(d, "RB prefix realign epoch=%u -- next load <= %u\n",
+                   (unsigned)epoch, (unsigned)d->prefix_load_cap);
+        }
+        /* A prefix NACK carries its earliest unsettled tick; other
+         * NACKs carry the ordinary confirmed frontier. */
+        rnet_rb_demote_resolved_through(d->rb, prefix ? (c ? c - 1u : 0u) : c);
+        rb_episode_abort(d, RNET_RB_ABORT_CLASS_REALIGN, "peer NACK");
+        /* Retry the supplied safe earlier load before the short
+         * snapshot ring ages out. Other refusals retain backoff. */
+        if (prefix) {
+            d->cooldown_until_tick = d->sim;
+            d->owed_retry_after = d->sim;
+        }
+    }
+}
+
 static void rb_drain_wire(RNetRbDriver *d)
 {
     RNetSession *s = rb_session(d);
@@ -3167,12 +3350,7 @@ static void rb_drain_wire(RNetRbDriver *d)
             rb_follow_or_defer(d, epoch, a, b, c, (int)slot, flags);
             break;
         case RNET_RB_SYNC_OP_NACK:
-            if (d->stage != kRbIdle && epoch == d->corr.epoch_id) {
-                /* c carries the follower's confirmed frontier: demote to a
-                 * mutually provable tick instead of guessing load-1. */
-                rnet_rb_demote_resolved_through(d->rb, c);
-                rb_episode_abort(d, RNET_RB_ABORT_CLASS_REALIGN, "peer NACK");
-            }
+            rb_on_nack(d, epoch, c, flags);
             break;
         case RNET_RB_SYNC_OP_ABORT:
             if (d->defer_valid && epoch == d->defer_epoch) {
@@ -3371,7 +3549,7 @@ static int rb_stage_expired(RNetRbDriver *d)
 #define RB_POST_RESEND_MIN_MS 50u
 
 /* See begin_resend_ms. Initiator only, while the episode waits on peers. */
-static void rb_begin_resend(RNetRbDriver *d)
+static void rb_begin_resend(RNetRbDriver *d, int immediate)
 {
     RNetSession *s = rb_session(d);
     uint32_t now = rb_now(d);
@@ -3379,7 +3557,7 @@ static void rb_begin_resend(RNetRbDriver *d)
     uint32_t every = d->rtt_ema_ms > RB_POST_RESEND_MIN_MS ? d->rtt_ema_ms
                                                             : RB_POST_RESEND_MIN_MS;
     if (!s || !d->initiator || (d->answered_mask & expect) == expect ||
-        (uint32_t)(now - d->begin_resend_ms) < every)
+        (!immediate && (uint32_t)(now - d->begin_resend_ms) < every))
         return;
     rnet_session_send_rb_sync(s, d->corr.epoch_id, d->corr.mismatch_tick,
                               d->corr.load_tick, d->corr.target_tick,
@@ -3392,13 +3570,13 @@ static void rb_begin_resend(RNetRbDriver *d)
 }
 
 /* See post_resend_ms. */
-static void rb_post_resend(RNetRbDriver *d)
+static void rb_post_resend(RNetRbDriver *d, int immediate)
 {
     RNetSession *s = rb_session(d);
     uint32_t now = rb_now(d);
     uint32_t every = d->rtt_ema_ms > RB_POST_RESEND_MIN_MS ? d->rtt_ema_ms
                                                             : RB_POST_RESEND_MIN_MS;
-    if (!s || (uint32_t)(now - d->post_resend_ms) < every)
+    if (!s || (!immediate && (uint32_t)(now - d->post_resend_ms) < every))
         return;
     rnet_session_send_rb_post(s, d->corr.epoch_id, d->corr.target_tick,
                               d->local_post_digest, 0u, 1u);
@@ -3406,11 +3584,83 @@ static void rb_post_resend(RNetRbDriver *d)
     d->n_post_resent++;
 }
 
+void rnet_rb_driver_peer_reconnected(RNetRbDriver *d)
+{
+    RNetSession *s;
+    if (!d || !d->started)
+        return;
+    switch (d->stage) {
+    case kRbSealing:
+    case kRbVerifying:
+    case kRbTipHold:
+        d->stage_entered_ms = rb_now(d);
+        rb_begin_resend(d, 1);
+        /* A peer may have missed the rows and baseline sent with BEGIN. */
+        rb_send_local_seal_rows(d);
+        break;
+    default:
+        return;
+    }
+    s = rb_session(d);
+    if (s && d->local_base_valid) {
+        const RNetRbDigestParts *p = &d->local_base;
+        rnet_session_send_rb_baseline(s, d->corr.epoch_id, d->corr.load_tick,
+                                      p->master, p->part[0], p->part[1], p->part[2]);
+    }
+    if (d->stage == kRbVerifying || d->stage == kRbTipHold) {
+        d->post_sent_ms = 0u; /* Do not sample RTT across the interruption. */
+        rb_post_resend(d, 1);
+    }
+}
+
+/* A snapshot before load includes every earlier predicted input. Resolve
+ * that prefix before publishing its digest: a late mismatch there needs an
+ * earlier replay, not a baseline-fork verdict for a known-unfixed timeline. */
+static int rb_baseline_prefix_ready(RNetRbDriver *d)
+{
+    uint32_t t, owed_t;
+    int slot, owed_slot;
+    uint32_t from = rnet_rb_resolved_through(d->rb) + 1u;
+
+    if (rb_owed_first(d, &owed_t, &owed_slot) && owed_t < d->corr.load_tick) {
+        rb_log(d, "RB baseline prefix needs correction tick=%u slot=%d "
+                  "before load=%u -- realigning before the baseline load\n",
+               (unsigned)owed_t, owed_slot, (unsigned)d->corr.load_tick);
+        rb_episode_abort(d, RNET_RB_ABORT_CLASS_REALIGN,
+                         "late correction precedes the baseline");
+        /* No machine state was loaded and the old tick is still in reach.
+         * Retry it now rather than age its snapshot through a cooldown. */
+        d->cooldown_until_tick = 0u;
+        return 0;
+    }
+    if (d->sim > RNET_INPUT_HIST_DEPTH &&
+        from < d->sim - RNET_INPUT_HIST_DEPTH)
+        from = d->sim - RNET_INPUT_HIST_DEPTH;
+    for (t = from; t < d->corr.load_tick && t < d->sim; ++t) {
+        for (slot = 0; slot < rb_slot_count(d); ++slot) {
+            RNetRbFrame row;
+            if (slot != rb_local_slot(d) &&
+                rnet_ih_get(&d->ih, slot, t, &row) && row.is_predicted) {
+                if (!d->baseline_waiting_logged) {
+                    rb_log(d, "RB baseline prefix waiting epoch=%u tick=%u "
+                              "slot=%d before load=%u\n",
+                           (unsigned)d->corr.epoch_id, (unsigned)t, slot,
+                           (unsigned)d->corr.load_tick);
+                    d->baseline_waiting_logged = 1;
+                }
+                return 0; /* reconcile promotes or marks it owed next poll */
+            }
+        }
+    }
+    return 1;
+}
+
 static void rb_pump_episode(RNetRbDriver *d)
 {
     switch (d->stage) {
     case kRbSealing:
-        if (rnet_rb_all_peer_seal_rows_complete(d->rb)) {
+        if (rnet_rb_all_peer_seal_rows_complete(d->rb) &&
+            rb_baseline_prefix_ready(d)) {
             rnet_rb_set_phase(d->rb, nRNetRbPhaseAwaitingBaseline);
             if (rb_run_replay(d))
                 rb_enter_verify(d);
@@ -3418,7 +3668,7 @@ static void rb_pump_episode(RNetRbDriver *d)
             rb_episode_abort(d, RNET_RB_ABORT_CLASS_ABORT,
                              "timed out waiting for peer seal rows");
         } else {
-            rb_begin_resend(d);
+            rb_begin_resend(d, 0);
         }
         break;
     case kRbVerifying: {
@@ -3465,8 +3715,8 @@ static void rb_pump_episode(RNetRbDriver *d)
             rb_episode_abort(d, RNET_RB_ABORT_CLASS_ABORT,
                              "timed out waiting for peer POST");
         } else {
-            rb_begin_resend(d);
-            rb_post_resend(d);
+            rb_begin_resend(d, 0);
+            rb_post_resend(d, 0);
         }
         break;
     }
@@ -3492,7 +3742,7 @@ static void rb_pump_episode(RNetRbDriver *d)
         } else {
             /* A peer that lost our POST is still verifying; every peer that
              * has committed has told us so, and tip-hold ends when all have. */
-            rb_post_resend(d);
+            rb_post_resend(d, 0);
         }
         break;
     default:
@@ -3507,12 +3757,14 @@ static void rb_reconcile_wire(RNetRbDriver *d)
     RNetSession *s = rb_session(d);
     int slots = rb_slot_count(d);
     int local = rb_local_slot(d);
-    uint32_t from = rnet_rb_resolved_through(d->rb) + 1u;
+    uint32_t from = 0u;
     int slot;
 
-    /* Nothing older than the history window can be reconciled anyway, and an
-     * un-advancing watermark would otherwise make this scan grow without
-     * bound as the match runs. */
+    /* Hash agreement does not promote input history. Equal predictions can
+     * remain flagged below the resolved watermark, then a later prefix scan
+     * demands an expired snapshot for a row whose owner already confirmed
+     * it. Reconcile every retained prediction against actual wire authority;
+     * the history window bounds the work even if confirmation stops. */
     if (d->sim > RNET_INPUT_HIST_DEPTH &&
         from < d->sim - RNET_INPUT_HIST_DEPTH)
         from = d->sim - RNET_INPUT_HIST_DEPTH;
@@ -4060,6 +4312,28 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
             rb_stats_seat_tip(d, s, slot, &st_seat);
             if (rnet_sched_on_remote_miss(slot, d->sim, wire, &st_seat,
                                           d->prediction_cap, &why)) {
+                /* Rebuilding the cushion forbids invention. Withholding an
+                 * already-arrived row here would therefore park the injector
+                 * on this same tick forever. Consume that real row exactly
+                 * as the ordinary hit path does; actual missing rows still
+                 * obey the scheduler, and ordinary grace can still produce
+                 * the intended forced rollback. */
+                if (d->force_invent_slot == slot && why &&
+                    strcmp(why, "cushion_rebuild") == 0 &&
+                    rnet_session_peek_remote_input(s, slot, wire, &sample) &&
+                    sample.valid) {
+                    d->force_invent_slot = -1;
+                    rb_log_raw(d, "rbe: injected mispredict cancelled slot=%d sim=%u "
+                                  "-- cushion rebuild requires real input\n",
+                               slot, (unsigned)d->sim);
+                    rb_row_from_sample(d, slot, d->sim, &sample, &row);
+                    if (d->host.admit_sample)
+                        d->host.admit_sample(d->host.ctx, slot, d->sim, &sample);
+                    rnet_ih_put(&d->ih, slot, &row);
+                    d->rows[slot] = row;
+                    rnet_sched_note_remote_hit();
+                    continue;
+                }
                 /* Same wedge as lockstep above: outside a grace wait (which
                  * times out into an invent) the scheduler is waiting for a
                  * REAL row -- cushion_rebuild, boot_tip_wait -- and that is
@@ -4340,6 +4614,38 @@ uint32_t rnet_rb_driver_confirmed_remaining(const RNetRbDriver *d)
 {
     uint32_t through = rnet_rb_driver_confirmed_through(d);
     return (d && d->sim > through) ? (d->sim - through) : 0u;
+}
+
+int rnet_rb_driver_confirmed_digest(const RNetRbDriver *d, uint32_t tick,
+                                    uint32_t *digest)
+{
+    uint32_t mask, from, owed, agreed = 0;
+    int slot, owed_slot;
+
+    if (!d || !d->started || !d->rb || d->refusal || d->stage != kRbIdle ||
+        d->in_resim || d->pending_admit != RNET_RB_ADMIT_STALL ||
+        tick >= d->sim || d->sim - tick > RNET_INPUT_HIST_DEPTH ||
+        tick > rnet_rb_resolved_through(d->rb) || !rb_hc_confirm_through(d, tick))
+        return 0;
+
+    mask = rb_expect_mask(d);
+    for (slot = 0; slot < RB_MAX_SLOTS; ++slot) {
+        uint32_t peer;
+        if (!(mask & (1u << slot)))
+            continue;
+        if (!rnet_hc_local_digest(&d->hc[slot], tick, &agreed) ||
+            !rnet_hc_peer_digest(&d->hc[slot], tick, &peer) || agreed != peer)
+            return 0;
+    }
+
+    from = d->sim > RNET_INPUT_HIST_DEPTH ? d->sim - RNET_INPUT_HIST_DEPTH : 0u;
+    if ((rb_owed_first(d, &owed, &owed_slot) && owed <= tick) ||
+        rnet_ih_first_predicted(&d->ih, mask, from, tick + 1u, NULL, NULL))
+        return 0;
+
+    if (digest)
+        *digest = agreed;
+    return 1;
 }
 
 int rnet_rb_driver_episode_active(const RNetRbDriver *d)

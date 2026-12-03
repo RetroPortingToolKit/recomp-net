@@ -88,10 +88,13 @@ int main(int argc, char **argv) {
     RNetSession *session; RNetRbDriver *driver;
     int slot, slots, delay = 3, started = 0, ready = 0, draining = 0, late_sent = 0, hold_set = 0;
     unsigned mismatch, late, target = 220, live_after_refusal = 0;
-    uint32_t start, refused_at = 0, sim_at_refusal = 0;
+    uint32_t refused_at = 0, sim_at_refusal = 0;
+    const uint32_t proof_tick = 100u;
+    uint32_t proof_expected = 0, proof_digest = 0;
+    int proof_seen = 0;
     char ready_path[2048], stop_path[2048], reason[64] = "";
     const char *expected;
-    if (argc != 10) return 2;
+    if (argc != 10 && argc != 11) return 2;
     slot = atoi(argv[1]); slots = atoi(argv[2]); expected = argv[6];
     mismatch = (unsigned)atoi(argv[7]); late = (unsigned)atoi(argv[8]);
     if (slot < 0 || slot >= slots || slots < 2 || slots > RNET_RB_MAX_SLOTS) return 2;
@@ -112,6 +115,7 @@ int main(int argc, char **argv) {
     memset(&config, 0, sizeof(config)); config.session = &session;
     config.local_slot = &slot; config.slot_count = &slots; config.input_delay = &delay;
     config.snap_depth = SNAPS; config.log_prefix = "boot_test";
+    config.env_alias = "RNET_BOOT_TEST_RB";
     memset(&host, 0, sizeof(host)); host.ctx = &p;
     host.snap_save = snap_save; host.snap_load = snap_load; host.snap_has = snap_has;
     host.snap_oldest = snap_oldest; host.snap_drop_after = snap_drop;
@@ -119,13 +123,18 @@ int main(int argc, char **argv) {
     host.digest_master = digest; host.digest_parts = parts;
     host.decode_sample = decode; host.neutral_row = neutral;
     host.request_return_to_lobby = refused; host.log = log_line; host.now_ms = now;
-    start = now(NULL);
-    while ((uint32_t)(now(NULL) - start) < 15000u) {
+    /* The ready/stop markers bound the tick workload; a refused session is
+     * observed below. Do not replace either contract with a host-time kill. */
+    for (;;) {
         RNetRbAdmit admit; FILE *marker;
         rnet_session_pump(session);
         if (!started) {
             if (!rnet_session_is_running(session)) { rnet_os_sleep_micros(1000); continue; }
-            if (!rnet_rb_driver_start(driver, &config, &host)) break;
+            if (argc == 11) {
+                uint32_t interval = (uint32_t)strtoul(argv[10], NULL, 10);
+                if (!rnet_rb_driver_start_with_snapshot_interval(driver, &config, &host, interval))
+                    break;
+            } else if (!rnet_rb_driver_start(driver, &config, &host)) break;
             started = 1;
         }
         if (late == 2 && !hold_set && p.state.tick + 1u >= target) {
@@ -146,7 +155,19 @@ int main(int argc, char **argv) {
             fclose(marker); rnet_rb_driver_request_quiesce(driver); draining = 1;
         }
         admit = rnet_rb_driver_poll_admit(driver);
+        {
+            uint32_t untouched = 0xfeedfaceu;
+            if (rnet_rb_driver_confirmed_digest(driver, rnet_rb_driver_sim_tick(driver),
+                                                &untouched) ||
+                untouched != 0xfeedfaceu ||
+                (admit != RNET_RB_ADMIT_STALL &&
+                 rnet_rb_driver_confirmed_digest(driver, proof_tick, NULL)) ||
+                (p.state.tick >= target &&
+                 rnet_rb_driver_confirmed_digest(driver, 0u, NULL)))
+                ++p.failed;
+        }
         if (rnet_rb_driver_refusal(driver)) {
+            if (rnet_rb_driver_confirmed_digest(driver, 0u, NULL)) ++p.failed;
             if (!refused_at) {
                 refused_at = now(NULL); sim_at_refusal = rnet_rb_driver_sim_tick(driver);
                 snprintf(reason, sizeof(reason), "%s", rnet_rb_driver_refusal(driver));
@@ -155,7 +176,14 @@ int main(int argc, char **argv) {
             if ((uint32_t)(now(NULL) - refused_at) >= 200) break;
         }
         if (admit != RNET_RB_ADMIT_STALL) {
-            step(&p, p.state.tick); rnet_rb_driver_finish_frame(driver);
+            const uint32_t tick = p.state.tick;
+            step(&p, tick);
+            if (tick == proof_tick) proof_expected = digest(&p);
+            rnet_rb_driver_finish_frame(driver);
+        }
+        if (!proof_seen && rnet_rb_driver_confirmed_digest(driver, proof_tick, &proof_digest)) {
+            proof_seen = 1;
+            if (proof_digest != proof_expected) ++p.failed;
         }
         if (p.unverified || rnet_rb_driver_quiesce_state(driver) == RNET_RB_QUIESCE_DRAINED ||
             rnet_rb_driver_quiesce_state(driver) == RNET_RB_QUIESCE_TIMED_OUT) break;
@@ -170,9 +198,11 @@ int main(int argc, char **argv) {
     }
     printf("{\"slot\":%d,\"sim\":%u,\"confirmed\":%u,\"agreed\":%u,\"unverified\":%u,"
            "\"refused\":%u,\"reason\":\"%s\",\"sim_at_refusal\":%u,\"live_after_refusal\":%u,"
-           "\"desync\":%u,\"failed\":%u,\"late_sent\":%d}\n", slot, p.state.tick,
+           "\"desync\":%u,\"failed\":%u,\"late_sent\":%d,\"proof_seen\":%d,\"proof_digest\":%u}\n",
+           slot, p.state.tick,
            rnet_rb_driver_confirmed_through(driver), p.agreed, p.unverified, p.refused, reason,
-           sim_at_refusal, live_after_refusal, rnet_rb_driver_desync_count(driver), p.failed, late_sent);
+           sim_at_refusal, live_after_refusal, rnet_rb_driver_desync_count(driver), p.failed,
+           late_sent, proof_seen, proof_digest);
     rnet_rb_driver_destroy(driver); rnet_session_destroy(session);
     return started && !p.failed ? 0 : 1;
 }

@@ -306,6 +306,9 @@ endif()
 
 # ---- Tests ----
 if(RNET_BUILD_TESTS)
+  add_executable(netsim_burst_test tests/netsim_burst_test.c src/transport/rnet_netsim.c)
+  target_include_directories(netsim_burst_test PRIVATE include src)
+  add_test(NAME netsim_burst_test COMMAND netsim_burst_test)
   enable_testing()
 
   find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -487,6 +490,10 @@ if(RNET_BUILD_TESTS)
   target_include_directories(rb_hold_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(rb_hold_retry_test PRIVATE recomp_net)
   add_test(NAME rb_hold_retry_test COMMAND rb_hold_retry_test)
+  add_executable(rb_prefix_retry_test tests/rb_prefix_retry_test.c)
+  target_link_libraries(rb_prefix_retry_test PRIVATE recomp_net)
+  target_include_directories(rb_prefix_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME rb_prefix_retry_test COMMAND rb_prefix_retry_test)
 
   # Deterministic datagram loss with a real driver in each process. Unlike
   # the fork-based matrix above, this also executes on Windows.
@@ -497,7 +504,6 @@ if(RNET_BUILD_TESTS)
     target_link_libraries(rb_boot_peer PRIVATE recomp_net)
     add_test(NAME rb_boot_digest_test COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/rb_boot_digest_test.py --peer $<TARGET_FILE:rb_boot_peer>)
-    set_tests_properties(rb_boot_digest_test PROPERTIES TIMEOUT 120)
   else()
     message(STATUS "Boot datagram regression requires a Python3 interpreter")
   endif()
