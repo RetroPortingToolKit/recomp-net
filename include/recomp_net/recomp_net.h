@@ -6,6 +6,7 @@
 #include "recomp_net/ice.h"
 #include "recomp_net/ice_rtt.h"
 #include "recomp_net/input.h"
+#include "recomp_net/input_ring.h"
 #include "recomp_net/input_contract.h"
 #include "recomp_net/input_hist.h"
 #include "recomp_net/hash_confirm.h"

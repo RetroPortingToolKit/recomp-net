@@ -60,3 +60,22 @@ rnet_u32 rnet_ring_highest_valid(const RNetInputRing *ring)
     }
     return found ? best : 0;
 }
+
+rnet_u32 rnet_ring_discard_after(RNetInputRing *ring, rnet_u32 tick)
+{
+    rnet_u32 removed = 0;
+    size_t i;
+    if (ring == NULL)
+        return 0;
+    for (i = 0; i < RNET_HISTORY_LENGTH; ++i)
+    {
+        RNetInputSample *sample = &ring->slots[i];
+        rnet_u32 distance = sample->tick - tick;
+        if (sample->valid && distance != 0 && distance < 0x80000000u)
+        {
+            memset(sample, 0, sizeof(*sample));
+            ++removed;
+        }
+    }
+    return removed;
+}
