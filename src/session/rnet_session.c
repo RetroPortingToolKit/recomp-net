@@ -89,6 +89,7 @@ typedef struct RNetIceHubBridge
 struct RNetSession
 {
     int local_inputs;
+    int telemetry; /* opt-in path echo and sample ages (rnet_session_enable_telemetry) */
     RNetCanonicalizeFn canonicalize;
     void *canonicalize_ctx;
     rnet_u32 sample_tick[RNET_HISTORY_LENGTH];
@@ -408,6 +409,11 @@ static void note_admit_ok(RNetSession *s)
     s->admit_ok_count++;
 }
 
+static rnet_u8 session_wire_version(const RNetSession *s)
+{
+    return (rnet_u8)(s->local_inputs ? RNET_WIRE_VERSION_LOCAL : RNET_WIRE_VERSION);
+}
+
 static void send_raw(RNetSession *s, const rnet_u8 *buf, int len);
 static void send_raw_epoch(RNetSession *s, const rnet_u8 *buf, int len, rnet_u16 epoch);
 
@@ -508,7 +514,8 @@ static void profiles_receive(RNetSession *s, const RNetDecodedPacket *p)
         s->profiles.caps[p->local_slot] = caps;
         s->profiles.offers |= bit;
         profiles_choose(s);
-    } else if (s->profiles.acks) {
+    } else if (s->profiles.full_identity ? s->profiles.acks != 0u
+                                         : s->profiles.offers == s->profiles.occupied) {
         if (p->rb_mismatch_tick != s->profiles.selected ||
             p->rb_load_tick != s->profiles.transcript ||
             p->rb_corrected_slot != 0u ||
@@ -861,7 +868,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         {
             break;
         }
-        if (pkt->wire_version != RNET_WIRE_VERSION)
+        if (pkt->wire_version != session_wire_version(s))
         {
             /* A different wire (e.g. the 7-byte seal row) would misparse
              * mid-match: never link with it. */
@@ -870,7 +877,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
                         "recomp-net: peer slot %u speaks wire version %u, this "
                         "build %u — not linking (update both to the same build)\n",
                         (unsigned)pkt->local_slot, (unsigned)pkt->wire_version,
-                        (unsigned)RNET_WIRE_VERSION);
+                        (unsigned)session_wire_version(s));
             s->peer_wire_version_mismatch = pkt->wire_version ? pkt->wire_version : 0xFFu;
             break;
         }
@@ -1118,13 +1125,13 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         }
         break;
     case RNET_PKT_RB_SYNC:
-        if (pkt->rb_initiator == 9u || pkt->rb_initiator == 10u)
+        if ((pkt->rb_initiator == 9u || pkt->rb_initiator == 10u) && experiment_echo_enabled(s))
         {
             experiment_echo_receive(s, pkt);
             break;
         }
         if (pkt->rb_initiator == PROFILE_OFFER || pkt->rb_initiator == PROFILE_ACK ||
-            pkt->rb_initiator == PROFILE_IDENTITY)
+            (pkt->rb_initiator == PROFILE_IDENTITY && s->profiles.full_identity))
         {
             profiles_receive(s, pkt);
             break;
@@ -2339,8 +2346,8 @@ static void state_on_probe_reply(RNetSession *s, const RNetDecodedPacket *pkt)
         (s->local_inputs && pkt->input_epoch != s->input_epoch))
     {
         if (s->state_probe_released_valid && pkt->state_probe_match && from != s->wire_slot &&
-            from < s->cfg.slot_count && rnet_config_slot_occupied(&s->cfg,from) &&
-            (!s->local_inputs || pkt->input_epoch == s->state_probe_released_epoch) &&
+            (!s->local_inputs || (from < s->cfg.slot_count && rnet_config_slot_occupied(&s->cfg,from) &&
+                                  pkt->input_epoch == s->state_probe_released_epoch)) &&
             pkt->state_op == s->state_probe_released_op && pkt->state_slot == s->state_probe_released_slot &&
             pkt->state_total_size == s->state_probe_released_size &&
             pkt->state_payload_crc == s->state_probe_released_crc)
@@ -2439,8 +2446,9 @@ static void maybe_bootstrap(RNetSession *s)
     {
         if (now - s->last_hello_ms >= 100ULL)
         {
-            len = rnet_proto_encode_hello(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, s->wire_slot,
-                                          s->cfg.slot_count, s->delay);
+            len = rnet_proto_encode_hello_version(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                                  s->wire_slot, s->cfg.slot_count, s->delay,
+                                                  session_wire_version(s));
             send_raw(s, buf, len);
             s->last_hello_ms = now;
         }
@@ -3381,8 +3389,9 @@ void rnet_session_pump(RNetSession *s)
         if (now - s->last_hello_ms >= 250ULL)
         {
             rnet_u8 buf[RNET_MAX_PACKET];
-            int len = rnet_proto_encode_hello(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
-                                              s->wire_slot, s->cfg.slot_count, s->delay);
+            int len = rnet_proto_encode_hello_version(buf, sizeof(buf), s->cfg.protocol_magic,
+                                                      s->cfg.session_id, s->wire_slot, s->cfg.slot_count,
+                                                      s->delay, session_wire_version(s));
             send_raw(s, buf, len);
             s->last_hello_ms = now;
         }

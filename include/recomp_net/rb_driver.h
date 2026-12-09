@@ -237,7 +237,28 @@ typedef struct RNetRbDriver RNetRbDriver;
 
 RNetRbDriver *rnet_rb_driver_create(void);
 void rnet_rb_driver_destroy(RNetRbDriver *d);
-/* Retained until destroy or next start, including after shutdown. */
+/* Opt-ins. With none set (the default) the driver behaves exactly as before
+ * these were added: no telemetry allocation or timing, no path echo, the
+ * advisory two-seat chain-fork log, and corrections decided on buttons and the
+ * left stick only.
+ *   TELEMETRY           match report counters, and the session's path echo
+ *                       (rnet_session_enable_telemetry).
+ *   TELEMETRY_RING      also retain RNET_TELEMETRY_TICKS per-tick rows
+ *                       (about 3.7 MB). Development builds only; requires
+ *                       TELEMETRY.
+ *   STRICT_CORRECTIONS  a two-seat confirmed chain fork that outlives the
+ *                       settle time refuses the match ("confirmed_state_desync")
+ *                       instead of the advisory log; a right-axis or
+ *                       controller-mode difference always rewinds.
+ * Set before start(); survives start()'s cold reset like the identity.
+ * Returns 0, or -1 when started or for unknown/inconsistent bits. */
+#define RNET_RB_DRIVER_TELEMETRY           (1u << 0)
+#define RNET_RB_DRIVER_TELEMETRY_RING      (1u << 1)
+#define RNET_RB_DRIVER_STRICT_CORRECTIONS  (1u << 2)
+int rnet_rb_driver_set_options(RNetRbDriver *d, uint32_t options);
+uint32_t rnet_rb_driver_options(const RNetRbDriver *d);
+/* NULL / 0 unless RNET_RB_DRIVER_TELEMETRY. Retained until destroy or next
+ * start, including after shutdown. */
 const RNetTelemetry *rnet_rb_driver_telemetry(const RNetRbDriver *d);
 size_t rnet_rb_driver_report(const RNetRbDriver *, char *out, size_t capacity);
 

@@ -101,7 +101,7 @@ static void work_clock_scenario(int sealed) {
     f->sealed=sealed;
     for(t=0;t<16;++t)for(seat=0;seat<2;++seat){f->truth[seat][t].size=32;f->truth[seat][t].valid=1;}
     f->release[2]=10; // A genuine input wait remains visible on the wall clock.
-    cfg.seats=2;cfg.row_size=32;cfg.delay=1;cfg.rollback_depth=8;cfg.tick_us=16667;
+    cfg.seats=2;cfg.row_size=32;cfg.delay=1;cfg.rollback_depth=8;cfg.tick_us=16667;cfg.telemetry_ticks=RNET_TELEMETRY_TICKS;
     host.ctx=f;host.save=save;host.load=load;host.drop_after=drop;host.publish=publish;
     host.resim_begin=begin;host.resim_end=end;host.digest=digest;host.now_us=now;host.work_us=work_now;
     host.neutral=neutral;host.input=input;host.sample=sample;
@@ -139,7 +139,7 @@ static void seal_boundary_scenario(int fail,int overreport) {
     f->sealed=1;f->seal_fail=fail;f->overreport_checkpoint=overreport;
     f->snapshot_cost=200;f->digest_cost=300;f->state=2166136261u;
     for(t=0;t<2;++t)for(seat=0;seat<2;++seat){f->truth[seat][t].size=32;f->truth[seat][t].valid=1;}
-    cfg.seats=2;cfg.row_size=32;cfg.delay=1;cfg.rollback_depth=8;cfg.tick_us=16667;
+    cfg.seats=2;cfg.row_size=32;cfg.delay=1;cfg.rollback_depth=8;cfg.tick_us=16667;cfg.telemetry_ticks=RNET_TELEMETRY_TICKS;
     host.ctx=f;host.save=save;host.load=load;host.drop_after=drop;host.publish=publish;
     host.resim_begin=begin;host.resim_end=end;host.finish_tick=finish_tick;
     host.now_us=now;host.work_us=work_now;host.neutral=neutral;host.input=input;host.sample=sample;
@@ -255,7 +255,7 @@ static void scenario(int incremental, int unread, int right_stick_only,int seale
         state = step(state, t, rows, unread); f->oracle[t] = state;
     }
     cfg.seats = 2; cfg.local_seat = 0; cfg.row_size = 32;
-    cfg.delay = 1; cfg.rollback_depth = 12; cfg.tick_us = 16667;
+    cfg.delay = 1; cfg.rollback_depth = 12; cfg.tick_us = 16667; cfg.telemetry_ticks = RNET_TELEMETRY_TICKS;
     host.ctx = f; host.save = save; host.load = load; host.drop_after = drop;
     host.publish = publish; host.resim_begin = begin; host.resim_end = end;
     host.digest = digest; host.now_us = now; host.neutral = neutral;

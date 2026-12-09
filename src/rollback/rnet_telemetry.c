@@ -5,24 +5,39 @@
 #include <stdlib.h>
 #include <string.h>
 struct RNetTelemetry {
-    RNetTickTelemetry ring[RNET_TELEMETRY_TICKS];
+    RNetTickTelemetry *ring; /* NULL when only counters are kept */
+    rnet_u32 capacity;
     RNetPeerTelemetry peers[RNET_MAX_SLOTS];
     rnet_u64 count, stalls, replays, corrections, latency, latency_n;
     rnet_u64 delay_total, episodes;
     rnet_u32 tick_us;
     RNetSyncMode mode;
 };
-RNetTelemetry *rnet_telemetry_create(RNetSyncMode mode, rnet_u32 tick_us) {
+RNetTelemetry *rnet_telemetry_create_retained(RNetSyncMode mode, rnet_u32 tick_us,
+                                              rnet_u32 retain_ticks) {
     RNetTelemetry *t = calloc(1, sizeof(*t));
-    if (t) { t->mode = mode; t->tick_us = tick_us; }
+    if (!t) return NULL;
+    if (retain_ticks) {
+        t->ring = calloc(retain_ticks, sizeof(*t->ring));
+        if (!t->ring) { free(t); return NULL; }
+        t->capacity = retain_ticks;
+    }
+    t->mode = mode; t->tick_us = tick_us;
     return t;
 }
-void rnet_telemetry_destroy(RNetTelemetry *t) { free(t); }
+RNetTelemetry *rnet_telemetry_create(RNetSyncMode mode, rnet_u32 tick_us) {
+    return rnet_telemetry_create_retained(mode, tick_us, RNET_TELEMETRY_TICKS);
+}
+void rnet_telemetry_destroy(RNetTelemetry *t) { if (t) free(t->ring); free(t); }
+rnet_u32 rnet_telemetry_capacity(const RNetTelemetry *t) { return t ? t->capacity : 0u; }
 void rnet_telemetry_record(RNetTelemetry *t, const RNetTickTelemetry *row) {
     RNetTickTelemetry *dst;
     if (!t || !row) return;
-    dst = &t->ring[t->count % RNET_TELEMETRY_TICKS];
-    *dst = *row; dst->sequence = t->count++;
+    if (t->ring) {
+        dst = &t->ring[t->count % t->capacity];
+        *dst = *row; dst->sequence = t->count;
+    }
+    ++t->count;
     t->stalls += row->stall_us; t->replays += row->replay_ticks;
     t->corrections += row->mispredicts; t->delay_total += row->delay;
     if (row->input_latency_valid) { t->latency += row->input_latency_us; ++t->latency_n; }
@@ -36,10 +51,10 @@ void rnet_telemetry_peer(RNetTelemetry *t, int seat, const RNetPeerTelemetry *p)
 size_t rnet_telemetry_read(const RNetTelemetry *t, rnet_u64 first,
                            RNetTickTelemetry *out, size_t cap) {
     rnet_u64 oldest; size_t n = 0;
-    if (!t || !out) return 0;
-    oldest = t->count > RNET_TELEMETRY_TICKS ? t->count - RNET_TELEMETRY_TICKS : 0;
+    if (!t || !out || !t->ring) return 0;
+    oldest = t->count > t->capacity ? t->count - t->capacity : 0;
     if (first < oldest) first = oldest;
-    while (first < t->count && n < cap) out[n++] = t->ring[first++ % RNET_TELEMETRY_TICKS];
+    while (first < t->count && n < cap) out[n++] = t->ring[first++ % t->capacity];
     return n;
 }
 size_t rnet_telemetry_report_extra(const RNetTelemetry *t, const RNetTickTelemetry *pending,
@@ -60,8 +75,8 @@ size_t rnet_telemetry_report_extra(const RNetTelemetry *t, const RNetTickTelemet
         "\"mispredicts\":%llu,\"episodes\":%llu,\"replay_ticks\":%llu,\"peers\":[",
         t->mode == RNET_SYNC_LOCAL_V4 ? "local-v4" : "episode-v3",
         (unsigned long long)t->count,
-        (unsigned long long)(t->count < RNET_TELEMETRY_TICKS ? t->count : RNET_TELEMETRY_TICKS),
-        (unsigned long long)(t->count > RNET_TELEMETRY_TICKS ? t->count - RNET_TELEMETRY_TICKS : 0),
+        (unsigned long long)(t->count < t->capacity ? t->count : t->capacity),
+        (unsigned long long)(t->count > t->capacity ? t->count - t->capacity : 0),
         t->tick_us, t->latency_n ? (double)t->latency / t->latency_n / 1000.0 : 0.0,
         (unsigned long long)t->latency_n, t->count ? (double)t->delay_total / t->count : 0.0,
         (double)stalls / 1000.0,

@@ -698,6 +698,10 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
         rnet_rb_driver_set_identity(d, 0x0b0b0b0bu, 0x0c0c0c0cu);
     if (sc->modset)
         rnet_rb_driver_set_modset(d, "mods none\n", modset_ok, NULL);
+    /* The confirmed-fork refusal is opt-in; default drivers keep the
+     * advisory log (and a stuck watermark) exactly as before. */
+    if (sc->force_chain_fork)
+        rnet_rb_driver_set_options(d, RNET_RB_DRIVER_STRICT_CORRECTIONS);
     if (!rnet_rb_driver_start(d, &cfg, &host))
         goto report;
 

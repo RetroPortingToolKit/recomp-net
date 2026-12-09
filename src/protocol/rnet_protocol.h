@@ -103,7 +103,11 @@ typedef struct RNetRbWireFrame
  * predates it). Peers of different versions refuse to link: version 2 widened
  * the seal-row frame. Version 3 adds a required safe-load meaning to prefix
  * NACKs; older drivers cannot recover those refusals correctly. */
-#define RNET_WIRE_VERSION 4u /* isolated local-rollback experiment */
+#define RNET_WIRE_VERSION 3u
+/* Sessions that opted in to local inputs (rnet_session_enable_local_inputs)
+ * advertise this instead, so they never link with a default-mode peer. The
+ * default protocol and its version are unchanged. */
+#define RNET_WIRE_VERSION_LOCAL 4u
 /* RNET_RB_SEAL_ROWS_CHUNK_MAX is public (recomp_net/rollback.h): a host that
  * chunks its own seal rows has to know the bound the send path enforces. */
 
@@ -112,6 +116,10 @@ rnet_u32 rnet_proto_checksum(const rnet_u8 *data, size_t len);
 /* Encode helpers return byte count or -1. */
 int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
                             rnet_u8 slot_count, rnet_u8 delay);
+/* Same, advertising an explicit wire version (RNET_WIRE_VERSION_LOCAL). */
+int rnet_proto_encode_hello_version(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                    rnet_u8 local_slot, rnet_u8 slot_count, rnet_u8 delay,
+                                    rnet_u8 wire_version);
 int rnet_proto_encode_ready(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot);
 int rnet_proto_encode_start(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u32 start_tick);
 /* input_epoch: bumps on hard_resync so in-flight tips from a prior post-load

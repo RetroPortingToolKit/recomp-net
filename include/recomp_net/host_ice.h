@@ -15,10 +15,12 @@
  *   GUEST  one offerer agent whose peer is the host.
  *          Seat moves preserve both endpoints and update routing metadata.
  *
- * Roles are fixed: the host answers, guests offer. TURN is configured from
- * the lobby's existing short-lived credentials. A
- * guest that cannot connect directly retries through TURN; completed agents
- * remain frozen. The lobby server has no gameplay UDP relay fallback.
+ * Roles are fixed: the host answers, guests offer. By default there is no
+ * TURN and no force-relay: a hub agent that cannot connect directly is a
+ * failure, and the lobby server's relay carries the match instead. An owner
+ * that opts in with rnet_host_ice_set_turn() configures TURN from the lobby's
+ * short-lived credentials; a guest not connected within 5 s then retries
+ * through TURN, and completed agents remain frozen.
  *
  * Signalling rides the lobby `signal` op addressed with to_player_id, in its
  * own type range so it cannot collide with the legacy game ICE (1-6), the
@@ -87,13 +89,6 @@ typedef struct RNetHostIceView {
     const char *stun_host;
     unsigned short stun_port;   /* 0 = 3478 */
     const char *bind_address;   /* NULL = any (test aid) */
-    /* Borrowed for this update; copied before agents use them. NULL/empty =
-     * no TURN service. Late credentials may rebuild only uncompleted agents. */
-    const char *turn_host;
-    unsigned short turn_port;
-    const char *turn_user;
-    const char *turn_pass;
-    int force_relay;
     /* Send one lobby `signal` addressed to to_player_id. 0 = sent / queued. */
     int (*send_signal)(const char *to_player_id, int type, int flag, const char *text, void *ctx);
     /* Send a complete lobby op as JSON (path_report). 0 = sent / queued. */
@@ -170,6 +165,13 @@ typedef struct RNetHostIceAgentInfo {
     rnet_u32 received_drops;
 } RNetHostIceAgentInfo;
 int rnet_host_ice_agent_info(const RNetIceAgent *,RNetHostIceAgentInfo *);
+/* Opt in to TURN for waiting-room agents (additive; RNetHostIceView is
+ * unchanged). Strings are copied. NULL/empty host or credentials = no TURN,
+ * the default. A change applies at the next rnet_host_ice_update and rebuilds
+ * only agents that have not completed. force_relay builds relay-only agents.
+ * Returns 0, or -1 for NULL h or an over-long string. */
+int rnet_host_ice_set_turn(RNetHostIce *h, const char *host, unsigned short port,
+                           const char *user, const char *pass, int force_relay);
 /* 1 when the agent for player_id exists and is COMPLETED. */
 int rnet_host_ice_peer_completed(const RNetHostIce *h, const char *player_id);
 /* Release an agent the caller took and will not hand to a session. */

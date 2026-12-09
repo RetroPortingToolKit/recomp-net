@@ -261,6 +261,12 @@ typedef void (*RNetCanonicalizeFn)(void *ctx, RNetInputSample *sample);
 int rnet_session_set_input_transform(RNetSession *, RNetCanonicalizeFn, void *ctx);
 int rnet_session_input_age_us(const RNetSession *, rnet_u32 tick, rnet_u64 *age);
 int rnet_session_get_peer_telemetry(const RNetSession *, int seat, RNetPeerTelemetry *out);
+/* Opt in to the path echo (RB_SYNC ops 9/10, four per second while RUNNING)
+ * and input sample ages. Off by default: a session that never calls this or
+ * rnet_session_enable_local_inputs sends no echo and stamps no samples, and
+ * passes ops 9/10 on exactly as before. Local-input sessions imply it. */
+int rnet_session_enable_telemetry(RNetSession *s);
+int rnet_session_telemetry_enabled(const RNetSession *s);
 
 /* Savestate / SRAM transfer ops for rnet_session_state_begin / probe. */
 #define RNET_STATE_OP_SAVE 0 /* peer stores file; admit stalls until probe/xfer done */

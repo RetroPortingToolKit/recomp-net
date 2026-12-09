@@ -51,6 +51,7 @@ struct RNetHostIce {
     char turn_host[128], turn_user[192], turn_pass[128];
     unsigned short turn_port;
     int force_relay;
+    int turn_changed; /* set by rnet_host_ice_set_turn, applied by update */
     char host_pid[RNET_HOST_ICE_ID_LEN]; /* guest: the one sender we accept */
     unsigned rejected;
     unsigned reports_sent;
@@ -139,6 +140,32 @@ int rnet_host_ice_agent_info(const RNetIceAgent *agent,RNetHostIceAgentInfo *out
     out->received_drops=rnet_ice_agent_recv_drops(agent);
     rnet_ice_agent_selected_info(agent,out->path,sizeof(out->path),NULL,0,NULL,0);
     return 1;
+}
+
+int rnet_host_ice_set_turn(RNetHostIce *h, const char *host, unsigned short port,
+                           const char *user, const char *pass, int force_relay)
+{
+    const char *th, *tu, *tp;
+    int enabled, changed;
+    if (h == NULL)
+        return -1;
+    enabled = host && host[0] && user && user[0] && pass && pass[0];
+    th = enabled ? host : ""; tu = enabled ? user : ""; tp = enabled ? pass : "";
+    if (strlen(th) >= sizeof(h->turn_host) || strlen(tu) >= sizeof(h->turn_user) ||
+        strlen(tp) >= sizeof(h->turn_pass))
+        return -1;
+    if (!enabled) { port = 0; force_relay = 0; }
+    changed = strcmp(h->turn_host, th) || strcmp(h->turn_user, tu) || strcmp(h->turn_pass, tp) ||
+              h->turn_port != port || h->force_relay != !!force_relay;
+    if (!changed)
+        return 0;
+    snprintf(h->turn_host, sizeof(h->turn_host), "%s", th);
+    snprintf(h->turn_user, sizeof(h->turn_user), "%s", tu);
+    snprintf(h->turn_pass, sizeof(h->turn_pass), "%s", tp);
+    h->turn_port = port;
+    h->force_relay = !!force_relay;
+    h->turn_changed = 1;
+    return 0;
 }
 
 int rnet_host_ice_sig_is_ours(int wire_type)
@@ -387,17 +414,9 @@ void rnet_host_ice_update(RNetHostIce *h, const RNetHostIceView *v)
     snprintf(h->stun_host, sizeof(h->stun_host), "%s", v->stun_host ? v->stun_host : "");
     h->stun_port = v->stun_port;
     snprintf(h->bind_address, sizeof(h->bind_address), "%s", v->bind_address ? v->bind_address : "");
-    {
-        int changed = strcmp(h->turn_host, v->turn_host ? v->turn_host : "") ||
-            strcmp(h->turn_user, v->turn_user ? v->turn_user : "") ||
-            strcmp(h->turn_pass, v->turn_pass ? v->turn_pass : "") ||
-            h->turn_port != v->turn_port || h->force_relay != !!v->force_relay;
-        snprintf(h->turn_host, sizeof(h->turn_host), "%s", v->turn_host ? v->turn_host : "");
-        snprintf(h->turn_user, sizeof(h->turn_user), "%s", v->turn_user ? v->turn_user : "");
-        snprintf(h->turn_pass, sizeof(h->turn_pass), "%s", v->turn_pass ? v->turn_pass : "");
-        h->turn_port = v->turn_port;
-        h->force_relay = !!v->force_relay;
-        if (changed) for (i = 0; i < RNET_HOST_ICE_MAX_PEERS; ++i) {
+    if (h->turn_changed) {
+        h->turn_changed = 0;
+        for (i = 0; i < RNET_HOST_ICE_MAX_PEERS; ++i) {
             HiPeer *p = &h->peer[i];
             if (!p->used || !p->agent || rnet_ice_agent_is_frozen(p->agent)) continue;
             if (h->role == 2) p->gen = next_gen(p->gen);

@@ -14,6 +14,9 @@ typedef struct RNetLocalConfig {
     RNetSession *session;
     rnet_u32 seats, local_seat, occupied_mask, row_size;
     rnet_u32 delay, rollback_depth, tick_us;
+    /* Per-tick telemetry rows to retain (RNET_TELEMETRY_TICKS for development
+     * builds). 0 keeps only the counters rnet_local_report needs. */
+    rnet_u32 telemetry_ticks;
 } RNetLocalConfig;
 typedef struct RNetLocalHost {
     void *ctx;

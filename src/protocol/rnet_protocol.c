@@ -80,8 +80,8 @@ int rnet_proto_tag_rb_epoch(rnet_u8 *buf, size_t size, size_t cap, rnet_u16 epoc
     return finish_packet(buf, c, cap);
 }
 
-int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
-                            rnet_u8 slot_count, rnet_u8 delay)
+int rnet_proto_encode_hello_version(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
+                            rnet_u8 slot_count, rnet_u8 delay, rnet_u8 wire_version)
 {
     rnet_u8 *c = out;
     if (cap < 20)
@@ -94,8 +94,15 @@ int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 s
     *c++ = local_slot;
     *c++ = slot_count;
     *c++ = delay;
-    *c++ = (rnet_u8)RNET_WIRE_VERSION;
+    *c++ = wire_version;
     return finish_packet(out, c, cap);
+}
+
+int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
+                            rnet_u8 slot_count, rnet_u8 delay)
+{
+    return rnet_proto_encode_hello_version(out, cap, magic, session_id, local_slot, slot_count, delay,
+                                           (rnet_u8)RNET_WIRE_VERSION);
 }
 
 int rnet_proto_encode_ready(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot)

@@ -341,7 +341,8 @@ RNetLocalDriver *rnet_local_create(const RNetLocalConfig *cfg, const RNetLocalHo
     d->peers = d->occupied & ~(1u << cfg->local_seat);
     if (!d->peers) { free(d); return NULL; }
     rnet_hc_reset(&d->hashes); rnet_hc_set_peer_mask(&d->hashes, d->peers);
-    d->telemetry = rnet_telemetry_create(RNET_SYNC_LOCAL_V4, cfg->tick_us);
+    d->telemetry = rnet_telemetry_create_retained(RNET_SYNC_LOCAL_V4, cfg->tick_us,
+                                                  cfg->telemetry_ticks);
     if (!d->telemetry) { free(d); return NULL; }
     if (cfg->session && rnet_session_set_local_delay(cfg->session, (rnet_u8)cfg->delay)) {
         rnet_local_destroy(d); return NULL;

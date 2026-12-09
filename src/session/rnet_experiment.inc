@@ -5,6 +5,14 @@ int rnet_session_enable_local_inputs(RNetSession *s) {
     s->local_inputs = 1; return 0;
 }
 int rnet_session_local_inputs_enabled(const RNetSession *s) { return s && s->local_inputs; }
+int rnet_session_enable_telemetry(RNetSession *s) {
+    if (!s || s->is_observer) return -1;
+    s->telemetry = 1; return 0;
+}
+int rnet_session_telemetry_enabled(const RNetSession *s) { return s && s->telemetry; }
+/* Path echo and sample ages run only for sessions that opted in: local inputs
+ * (its delay controller reads them) or explicit telemetry. */
+static int experiment_echo_enabled(const RNetSession *s) { return s->local_inputs || s->telemetry; }
 int rnet_session_set_local_delay(RNetSession *s, rnet_u8 delay) {
     if (!s || !s->local_inputs || delay > 20u) return -1;
     s->delay = delay; s->cfg.input_delay = delay; s->delay_pending = 0;
@@ -20,6 +28,7 @@ static void experiment_canonicalize(RNetSession *s, RNetInputSample *sample) {
 }
 static void experiment_sample_stamp(RNetSession *s, rnet_u32 tick) {
     rnet_u32 i = tick % RNET_HISTORY_LENGTH;
+    if (!experiment_echo_enabled(s)) return;
     s->sample_tick[i] = tick; s->sample_ms[i] = session_now(s); s->sample_valid[i] = 1;
 }
 int rnet_session_input_age_us(const RNetSession *s, rnet_u32 tick, rnet_u64 *age) {
@@ -50,7 +59,7 @@ static void experiment_echo_receive(RNetSession *s, const RNetDecodedPacket *pkt
 static void experiment_echo_drive(RNetSession *s) {
     rnet_u64 now;
     rnet_u32 i, seat, seq, expected = 0;
-    if (s->phase != RNET_PHASE_RUNNING || s->is_observer) return;
+    if (!experiment_echo_enabled(s) || s->phase != RNET_PHASE_RUNNING || s->is_observer) return;
     now = session_now(s);
     if (s->echo_last_ms && now - s->echo_last_ms < 250u) return;
     seq = ++s->echo_seq; i = seq % 32u;

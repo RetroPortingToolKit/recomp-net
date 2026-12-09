@@ -25,8 +25,15 @@ typedef struct RNetPeerTelemetry {
     /* 0 unknown, 1 direct/LAN, 2 host relay, 3 TURN. */
     rnet_u32 path;
 } RNetPeerTelemetry;
+/* Retains RNET_TELEMETRY_TICKS per-tick rows (development use). */
 RNetTelemetry *rnet_telemetry_create(RNetSyncMode mode, rnet_u32 tick_us);
+/* Retains retain_ticks rows; 0 keeps only the summary counters the report
+ * needs (a few hundred bytes, no ring), for player builds. */
+RNetTelemetry *rnet_telemetry_create_retained(RNetSyncMode mode, rnet_u32 tick_us,
+                                              rnet_u32 retain_ticks);
 void rnet_telemetry_destroy(RNetTelemetry *t);
+/* Rows this instance retains; 0 for counters only or NULL. */
+rnet_u32 rnet_telemetry_capacity(const RNetTelemetry *t);
 /* One record per completed live tick; replay work is charged to the next live tick. */
 void rnet_telemetry_record(RNetTelemetry *t, const RNetTickTelemetry *tick);
 void rnet_telemetry_peer(RNetTelemetry *t, int seat, const RNetPeerTelemetry *peer);

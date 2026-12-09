@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
     size_t n = info(&m, sizeof m);
     CHECK(n == sizeof m && m.struct_size == sizeof m);
     CHECK(rnet_module_check(&m, n, RNET_MODULE_FEATURE_RBENGINE) == 0);
-    CHECK(m.wire_version == 4 && m.abi_minor >= 2);
+    CHECK(m.wire_version == 3 && m.abi_minor >= 6);
     RNetModuleInfo bad = m; bad.abi_version += 1;
     CHECK(rnet_module_check(&bad, n, 0) != 0);
     CHECK(module_symbol(h, "rnet_rb_driver_create"));
@@ -40,6 +40,10 @@ int main(int argc, char **argv) {
     CHECK(module_symbol(h, "rnet_local_control_begin"));
     CHECK(module_symbol(h, "rnet_local_control_state"));
     CHECK(module_symbol(h, "rnet_rb_driver_report"));
+    CHECK(module_symbol(h, "rnet_rb_driver_set_options"));
+    CHECK(module_symbol(h, "rnet_session_enable_telemetry"));
+    CHECK(module_symbol(h, "rnet_telemetry_create_retained"));
+    CHECK(module_symbol(h, "rnet_host_ice_set_turn"));
     CHECK(module_symbol(h, "rnet_session_get_peer_telemetry"));
     CHECK(module_symbol(h, "rnet_session_create"));
     CHECK(module_symbol(h, "rbe_snap_ring_create"));
