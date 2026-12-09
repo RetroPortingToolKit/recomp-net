@@ -265,6 +265,8 @@ int rnet_lobby_send_signal(int type, int flag, const char *text);
 
 /* Host's preference for ICE as the host relay's path (see host_ice_step). */
 static int g_relay_via_ice_pref = 1;
+static int g_host_ice_turn_pref = 0; /* waiting-room TURN: opt-in only */
+static int g_host_ice_turn_applied = 0;
 static void ice_launch_capture(void);
 static int room_relays_via_ice(void);
 
@@ -1411,6 +1413,8 @@ static RNetHostIce *g_host_ice;
 
 void rnet_lobby_set_relay_via_ice(int on) { g_relay_via_ice_pref = on ? 1 : 0; }
 int  rnet_lobby_relay_via_ice(void) { return g_relay_via_ice_pref; }
+void rnet_lobby_set_host_ice_turn(int on) { g_host_ice_turn_pref = on ? 1 : 0; }
+int  rnet_lobby_host_ice_turn(void) { return g_host_ice_turn_pref; }
 
 /* The room's published caps ask for ICE as the host relay's path. */
 static int room_relays_via_ice(void)
@@ -1512,12 +1516,22 @@ static void host_ice_step(void)
     }
     v.peers = peers;
     v.peer_count = n;
-    /* STUN only. The lobby's Coturn mint is deliberately not used: hub agents
-     * never use TURN. */
+    /* STUN only by default: hub agents use TURN only when the owner opted in
+     * (rnet_lobby_set_host_ice_turn). */
     tc = rnet_lobby_turn_credentials();
     if (tc && tc->valid && tc->stun_host[0]) {
         v.stun_host = tc->stun_host;
         v.stun_port = (unsigned short)(tc->stun_port > 0 ? tc->stun_port : 3478);
+    }
+    if (g_host_ice_turn_pref && tc && tc->valid && tc->turn_host[0] && tc->username[0] &&
+        tc->password[0]) {
+        (void)rnet_host_ice_set_turn(g_host_ice, tc->turn_host,
+            (unsigned short)(tc->turn_port > 0 ? tc->turn_port : 3478),
+            tc->username, tc->password, 0);
+        g_host_ice_turn_applied = 1;
+    } else if (g_host_ice_turn_applied) {
+        (void)rnet_host_ice_set_turn(g_host_ice, NULL, 0, NULL, NULL, 0);
+        g_host_ice_turn_applied = 0;
     }
     v.send_signal = host_ice_send_signal;
     v.send_json = host_relay_send;

@@ -635,6 +635,12 @@ int  rnet_lobby_relay_host_pref(void);
  */
 void rnet_lobby_set_relay_via_ice(int on);
 int  rnet_lobby_relay_via_ice(void);
+/* Waiting-room TURN, default OFF (STUN only, as before). ON passes the lobby's
+ * TURN credentials to the waiting-room agents (rnet_host_ice_set_turn): a
+ * guest not connected within 5 s retries through TURN. For owners that keep
+ * the waiting-room path for the match (launcher-owned transport). */
+void rnet_lobby_set_host_ice_turn(int on);
+int  rnet_lobby_host_ice_turn(void);
 /* Live state of the waiting-room agents (RNetHostIceStatus, host_ice.h).
  * Returns 1 when the room runs them, 0 when idle. */
 struct RNetHostIceStatus;

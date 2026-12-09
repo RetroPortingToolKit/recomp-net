@@ -67,6 +67,7 @@
 #include "recomp_net/input.h"
 #include "recomp_net/rollback.h"
 #include "recomp_net/session.h"
+#include "recomp_net/telemetry.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -236,6 +237,30 @@ typedef struct RNetRbDriver RNetRbDriver;
 
 RNetRbDriver *rnet_rb_driver_create(void);
 void rnet_rb_driver_destroy(RNetRbDriver *d);
+/* Opt-ins. With none set (the default) the driver behaves exactly as before
+ * these were added: no telemetry allocation or timing, no path echo, the
+ * advisory two-seat chain-fork log, and corrections decided on buttons and the
+ * left stick only.
+ *   TELEMETRY           match report counters, and the session's path echo
+ *                       (rnet_session_enable_telemetry).
+ *   TELEMETRY_RING      also retain RNET_TELEMETRY_TICKS per-tick rows
+ *                       (about 3.7 MB). Development builds only; requires
+ *                       TELEMETRY.
+ *   STRICT_CORRECTIONS  a two-seat confirmed chain fork that outlives the
+ *                       settle time refuses the match ("confirmed_state_desync")
+ *                       instead of the advisory log; a right-axis or
+ *                       controller-mode difference always rewinds.
+ * Set before start(); survives start()'s cold reset like the identity.
+ * Returns 0, or -1 when started or for unknown/inconsistent bits. */
+#define RNET_RB_DRIVER_TELEMETRY           (1u << 0)
+#define RNET_RB_DRIVER_TELEMETRY_RING      (1u << 1)
+#define RNET_RB_DRIVER_STRICT_CORRECTIONS  (1u << 2)
+int rnet_rb_driver_set_options(RNetRbDriver *d, uint32_t options);
+uint32_t rnet_rb_driver_options(const RNetRbDriver *d);
+/* NULL / 0 unless RNET_RB_DRIVER_TELEMETRY. Retained until destroy or next
+ * start, including after shutdown. */
+const RNetTelemetry *rnet_rb_driver_telemetry(const RNetRbDriver *d);
+size_t rnet_rb_driver_report(const RNetRbDriver *, char *out, size_t capacity);
 
 /* Identity and mod set are properties of the PROCESS, not of a match: they
  * survive start()'s cold reset. Set them before start(). Fingerprints are
@@ -385,7 +410,8 @@ const char *rnet_rb_driver_stall_tag(const RNetRbDriver *d);
  * peers did not start from the same state), "boot_digest_timeout" (a peer's
  * starting-state digest was not received in time), "mod_set_mismatch" (the peers'
  * content fingerprints differ), "mod_set_not_agreed" (the host's set could not
- * be confirmed or honoured). Stable codes, suitable for a launcher's
+ * be confirmed or honoured), "confirmed_state_desync" (a two-seat confirmed
+ * chain fork persisted after outstanding corrections and settle). Stable codes, suitable for a launcher's
  * last_error. Latched until the next start. */
 const char *rnet_rb_driver_refusal(const RNetRbDriver *d);
 /* Last digest fork: tick + partition name, and both peers' master digests. */

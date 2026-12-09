@@ -65,6 +65,12 @@ int rnet_proto_is_rb_control(rnet_u16 type)
            type == RNET_PKT_RB_FRAME_COMMIT || type == RNET_PKT_RB_RESOLVED;
 }
 
+int rnet_proto_is_state_probe_control(rnet_u16 type)
+{
+    return type == RNET_PKT_STATE_PROBE || type == RNET_PKT_STATE_PROBE_REPLY ||
+           type == RNET_PKT_STATE_PROBE_DONE;
+}
+
 int rnet_proto_tag_rb_epoch(rnet_u8 *buf, size_t size, size_t cap, rnet_u16 epoch)
 {
     rnet_u8 *c;
@@ -74,8 +80,8 @@ int rnet_proto_tag_rb_epoch(rnet_u8 *buf, size_t size, size_t cap, rnet_u16 epoc
     return finish_packet(buf, c, cap);
 }
 
-int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
-                            rnet_u8 slot_count, rnet_u8 delay)
+int rnet_proto_encode_hello_version(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
+                            rnet_u8 slot_count, rnet_u8 delay, rnet_u8 wire_version)
 {
     rnet_u8 *c = out;
     if (cap < 20)
@@ -88,8 +94,15 @@ int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 s
     *c++ = local_slot;
     *c++ = slot_count;
     *c++ = delay;
-    *c++ = (rnet_u8)RNET_WIRE_VERSION;
+    *c++ = wire_version;
     return finish_packet(out, c, cap);
+}
+
+int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
+                            rnet_u8 slot_count, rnet_u8 delay)
+{
+    return rnet_proto_encode_hello_version(out, cap, magic, session_id, local_slot, slot_count, delay,
+                                           (rnet_u8)RNET_WIRE_VERSION);
 }
 
 int rnet_proto_encode_ready(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot)
@@ -987,7 +1000,7 @@ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RN
     default:
         return -1;
     }
-    if (rnet_proto_is_rb_control(out->type)) {
+    if (rnet_proto_is_rb_control(out->type) || rnet_proto_is_state_probe_control(out->type)) {
         /* Legacy packets are generation zero. A post-load session rejects them. */
         if (end - c == 2) out->input_epoch = read_u16(&c);
         else if (end != c) return -1;
