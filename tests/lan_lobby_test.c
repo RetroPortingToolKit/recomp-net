@@ -32,6 +32,11 @@ int main(void)
     room.input_prediction = 7;
     room.session_variant = 37;
     snprintf(room.mod_set, sizeof(room.mod_set), "test.coop@1/coop player1=zero;test.view@1/wide aspect=21:9");
+    /* Ordinary co-op plus its default mods can exceed the old 512-byte room
+     * field. Exercise almost the full supported admission configuration. */
+    while (strlen(room.mod_set) + sizeof(";test.extra@1/feature value=enabled") < 1000)
+        strcat(room.mod_set, ";test.extra@1/feature value=enabled");
+    expect(strlen(room.mod_set) > 512, "regression configuration exceeds old room limit");
 
     expect(rnet_lan_lobby_publish(path, &room) == RNET_LAN_LOBBY_OK,
            "publish room");

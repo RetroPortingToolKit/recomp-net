@@ -52,7 +52,7 @@ extern "C" {
 #define RNET_PKT_MODSET 26      /* host->peer: canonical effective mod set */
 #define RNET_PKT_MODSET_ACK 27  /* peer->host: can/cannot honour it, and why */
 
-#define RNET_MODSET_TEXT_MAX 1024u
+#define RNET_MODSET_TEXT_MAX RNET_MOD_SET_MAX
 #define RNET_MODSET_REASON_MAX 96u
 
 /* MODSET_ACK status */

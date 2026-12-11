@@ -147,6 +147,9 @@ int main(void)
     snprintf(hroom.endpoint, sizeof(hroom.endpoint), "%s", bind_h);
     hroom.session_variant = 37;
     snprintf(hroom.mod_set, sizeof(hroom.mod_set), "test.coop@1/coop player1=zero");
+    while (strlen(hroom.mod_set) + sizeof(";test.extra@1/feature value=enabled") < 1000)
+        strcat(hroom.mod_set, ";test.extra@1/feature value=enabled");
+    ck(strlen(hroom.mod_set) > 512, "long configuration exceeds the old room limit");
 
     /* --- 1. the non-blocking join, single-threaded -------------------- */
     printf("  non-blocking join while the host is pumped on the same thread\n");
