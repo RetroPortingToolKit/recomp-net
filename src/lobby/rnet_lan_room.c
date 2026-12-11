@@ -6,7 +6,8 @@
 #include <limits.h>
 #include <stdio.h>
 
-enum { PKT_MAX=2048, HEADER=36, RETRY_MS=200, TIMEOUT_MS=10000, HANDOFF_MS=800 };
+/* The complete mod configuration plus all eight maximum-length seat names. */
+enum { PKT_MAX=4096, HEADER=36, RETRY_MS=200, TIMEOUT_MS=10000, HANDOFF_MS=800 };
 enum { JOIN=1,ROOM,ACK,OP,LEAVE,START,START_ACK,NAK,CLOSE,PING,PONG,CHAT_REQUEST,CHAT_ECHO };
 enum { READY=1,MOVE=2 };
 static const rnet_u8 magic[8]={'R','N','E','T','L','R','4',1};

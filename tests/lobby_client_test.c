@@ -493,6 +493,15 @@ static void case_mod_set_round_trips(void)
     /* Option values are part of the identity, not decoration. */
     ck(strstr(back.mod_set, "language=en") != NULL,
        "resolved option values survive");
+    while (strlen(caps.mod_set) + sizeof(";test.extra@1/feature value=enabled") < 1000)
+        strcat(caps.mod_set, ";test.extra@1/feature value=enabled");
+    ck(strlen(caps.mod_set) > 512, "regression configuration exceeds old lobby limit");
+    ck(append_match_caps_json(json, sizeof(json), &caps) > 0, "long caps encode");
+    ck(json_extract_object(json, "match_caps", obj, sizeof(obj)) != 0,
+       "long caps object extracts");
+    memset(&back, 0, sizeof(back));
+    parse_match_caps_object(obj, &back);
+    ck(!strcmp(back.mod_set, caps.mod_set), "long mod configuration survives verbatim");
 }
 
 

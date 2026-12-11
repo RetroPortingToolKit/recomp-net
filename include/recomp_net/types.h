@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Canonical mod configuration, including its terminating NUL. Keep lobby,
+ * LAN and rollback admission on the same capacity. */
+#define RNET_MOD_SET_MAX 1024
+
 #ifdef __cplusplus
 extern "C" {
 #endif
