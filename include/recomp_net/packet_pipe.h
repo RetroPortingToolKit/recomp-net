@@ -44,6 +44,9 @@ size_t rnet_packet_pipe_history(RNetPacketPipe *pipe,RNetPipeDepth *out,size_t c
 /* Kept separate to preserve the original by-value stats ABI. */
 unsigned rnet_packet_pipe_os_error(RNetPacketPipe *pipe);
 const char *rnet_packet_pipe_os_reason(unsigned error);
+/* Out-of-band local notification from an authenticated host bridge. */
+int rnet_packet_pipe_link_lost(RNetPacketPipe *pipe,rnet_u8 slot);
+unsigned rnet_packet_pipe_lost_mask(RNetPacketPipe *pipe);
 void rnet_packet_pipe_close(RNetPacketPipe *pipe);
 RNetPacketTransport rnet_packet_pipe_transport(RNetPacketPipe *pipe);
 int rnet_packet_pipe_send(RNetPacketPipe *pipe,const rnet_u8 *bytes,size_t size);
