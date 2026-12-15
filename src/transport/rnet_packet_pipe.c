@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+int rnet_packet_hub_departure(rnet_u8 *out,size_t capacity,rnet_u32 magic,
+                              rnet_u32 session_id,int slot,int slot_count) {
+    if(!out || slot_count<2 || slot_count>RNET_MAX_SLOTS || slot<=0 || slot>=slot_count)return -1;
+    return rnet_proto_encode_bye(out,capacity,magic,session_id,(rnet_u8)slot);
+}
+
 int rnet_packet_source_valid(const rnet_u8 *bytes,size_t size,rnet_u32 magic,
                              rnet_u32 session_id,int source_slot,int slot_count) {
     RNetDecodedPacket packet;

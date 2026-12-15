@@ -53,6 +53,12 @@ int rnet_packet_pipe_send(RNetPacketPipe *pipe,const rnet_u8 *bytes,size_t size)
 int rnet_packet_pipe_recv(RNetPacketPipe *pipe,rnet_u8 *bytes,size_t capacity);
 int rnet_packet_pipe_error(const RNetPacketPipe *pipe);
 
+/* The authenticated hub can relay a departure to its other guests when
+ * a failed guest link cannot carry the normal BYE. Use only for a terminal
+ * loss, with the slot from the host's link table, never from a datagram. */
+int rnet_packet_hub_departure(rnet_u8 *out,size_t capacity,rnet_u32 magic,
+                              rnet_u32 session_id,int slot,int slot_count);
+
 /* Validate a complete gameplay datagram against its authenticated ICE sender
  * before a host hub forwards it. Includes normal protocol decoding/checksum,
  * session identity and source slot; START/DELAY_SYNC are host-only. */
