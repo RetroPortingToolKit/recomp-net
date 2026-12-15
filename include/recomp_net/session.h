@@ -120,8 +120,14 @@ int rnet_session_input_desync(const RNetSession *s, rnet_u32 *tick, rnet_u32 *lo
 /** Best-effort BYE so the peer can drop immediately instead of waiting for timeout. */
 int rnet_session_send_bye(RNetSession *s);
 
+#define RNET_ROLLBACK_SILENCE_MS 15000u
+
 /**
  * Non-zero if peer sent BYE or no valid UDP for timeout_ms after first RX.
+ * Once the shared rollback driver manages a live direct LAN/ICE match, the
+ * timeout is per occupied peer and has a common 15 second floor. The worker
+ * maintains the link for simulation pauses of up to 60 seconds. No heartbeat
+ * survives a process freeze. Zero remains BYE-only in every mode.
  * Pass ~1500 for a snappy disconnect while still tolerating brief stalls.
  * Pass 0 for BYE-only (no silence timeout) — used during load barriers and
  * while LINKING before HELLO (rematch boot can exceed 15s on one peer).

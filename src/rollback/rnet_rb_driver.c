@@ -21,6 +21,7 @@
  */
 
 #include "recomp_net/rb_driver.h"
+#include "session/rnet_driver_internal.h"
 #include "rnet_telemetry_internal.h"
 
 #include <stdarg.h>
@@ -1863,6 +1864,7 @@ int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDri
         }
         if (rb_session(d)) (void)rnet_session_enable_telemetry(rb_session(d));
     }
+    if (rb_session(d)) rnet_session_manage_rollback(rb_session(d), rb_expect_mask(d));
     d->started = 1;
     d->stall_tag = NULL;
     rb_log(d, "ROLLBACK start slot=%d slots=%d D=%d P=%d "

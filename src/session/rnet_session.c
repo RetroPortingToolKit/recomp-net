@@ -116,6 +116,9 @@ struct RNetSession
     RNetHostVTable host;
     RNetTransport transport;
     RNetDriverCounters *driver;
+    RNetSessionDriver *idle;
+    rnet_u32 rollback_peers;
+    int idle_failed;
     int delay_mismatch_logged;
     RNetIceAgent *ice;
     /* ICE hub (host-as-relay): one agent per guest seat in ice_hub_mask. */
@@ -448,6 +451,15 @@ static rnet_u8 session_wire_version(const RNetSession *s)
 }
 
 static void send_raw(RNetSession *s, const rnet_u8 *buf, int len);
+/* A send may come directly from the rollback driver, outside pump(). */
+static int session_send(RNetSession *s, const rnet_u8 *buf, size_t len)
+{
+    rnet_idle_enter(s->idle);
+    int n = rnet_transport_send(&s->transport, buf, len);
+    rnet_idle_leave(s->idle);
+    return n;
+}
+
 static void send_raw_epoch(RNetSession *s, const rnet_u8 *buf, int len, rnet_u16 epoch);
 
 /* Additive RB_SYNC startup ops, deliberately separate from episode state.
@@ -1448,7 +1460,7 @@ static void send_raw_epoch(RNetSession *s, const rnet_u8 *buf, int len, rnet_u16
         return;
     }
     if (s->driver) ++s->driver->tx;
-    (void)rnet_transport_send(&s->transport, buf, (size_t)len);
+    (void)session_send(s, buf, (size_t)len);
 }
 static void send_raw(RNetSession *s, const rnet_u8 *buf, int len)
 {
@@ -1480,7 +1492,9 @@ static void pump_recv(RNetSession *s)
 
     while (guard-- > 0)
     {
-        n = rnet_transport_recv(&s->transport, buf, sizeof(buf));
+        rnet_u64 received = 0;
+        n = s->idle ? rnet_idle_recv(s->idle, buf, &received) : 0;
+        if (!n) n = rnet_transport_recv(&s->transport, buf, sizeof(buf));
         if (n <= 0)
         {
             break;
@@ -1490,10 +1504,13 @@ static void pump_recv(RNetSession *s)
         {
             int from = packet_sender_slot(&pkt);
             rnet_transport_accept_pending_peer(&s->transport);
-            s->last_peer_rx_ms = session_now(s);
+            /* A buffered packet is not evidence of activity at dequeue time. */
+            if (!received) received = session_now(s);
+            if (received > s->last_peer_rx_ms) s->last_peer_rx_ms = received;
             if (from >= 0 && from < RNET_MAX_SLOTS && from != (int)s->wire_slot)
             {
-                s->peer_rx_ms[from] = s->last_peer_rx_ms ? s->last_peer_rx_ms : 1u;
+                if (received >= s->peer_rx_ms[from])
+                    s->peer_rx_ms[from] = received ? received : 1u;
             }
             s->packets_rx++;
             handle_decoded(s, &pkt);
@@ -2922,6 +2939,7 @@ void rnet_session_destroy(RNetSession *s)
     {
         return;
     }
+    rnet_idle_stop(&s->idle);
     state_clear(s);
     rnet_transport_shutdown(&s->transport);
     rnet_ice_agent_destroy(s->ice);
@@ -2943,6 +2961,7 @@ int rnet_session_start_lan(RNetSession *s, const char *bind_hostport, const char
     {
         return -1;
     }
+    rnet_idle_stop(&s->idle);
     if (rnet_transport_start_lan(&s->transport, bind_hostport, peer_hostport) != 0)
     {
         return -1;
@@ -2960,6 +2979,7 @@ int rnet_session_start_lan_hub(RNetSession *s, const char *bind_hostport)
     }
     /* Transport fan-out hub (lobby owner). Sim local_slot is independent —
      * seats may be reordered; guests still dial this peer's endpoint. */
+    rnet_idle_stop(&s->idle);
     if (rnet_transport_start_lan_hub(&s->transport, bind_hostport) != 0)
     {
         return -1;
@@ -2981,6 +3001,7 @@ int rnet_session_start_ice(RNetSession *s, const RNetIceConfig *ice)
     {
         return -1;
     }
+    rnet_idle_stop(&s->idle);
     local = *ice;
     if (s->ice != NULL)
     {
@@ -3048,6 +3069,7 @@ int rnet_session_start_ice_hub(RNetSession *s, const RNetIceConfig *ice, rnet_u3
     {
         return -1;
     }
+    rnet_idle_stop(&s->idle);
     local = *ice;
     local.bind_port = 0;   /* never a fixed port: N agents on one port collide */
     local.controlling = 0; /* host answers; guests offer */
@@ -3118,6 +3140,7 @@ fail:
 static void session_ice_reset_transport(RNetSession *s)
 {
     int i;
+    rnet_idle_stop(&s->idle);
     if (s->ice != NULL)
     {
         rnet_ice_agent_destroy(s->ice);
@@ -3331,7 +3354,7 @@ do_fallback:
 }
 #endif
 
-void rnet_session_pump(RNetSession *s)
+static void pump_foreground(RNetSession *s)
 {
     if (s == NULL)
     {
@@ -3444,6 +3467,39 @@ void rnet_session_pump(RNetSession *s)
         {
             emit_delay_sync(s, s->delay_pending_value, s->delay_pending_effective);
         }
+    }
+}
+
+void rnet_session_manage_rollback(RNetSession *s, rnet_u32 peers)
+{
+    s->rollback_peers = peers;
+}
+
+/* Only the built-in transports can be handed off. A custom session clock
+ * is caller-owned (for example a deterministic playback or a unit test).
+ * Start after negotiation, so the peer addresses and wire version are final. */
+void rnet_session_pump(RNetSession *s)
+{
+    if (!s) return;
+    rnet_idle_enter(s->idle);
+    pump_foreground(s);
+    rnet_idle_leave(s->idle);
+    if (s->idle || !s->rollback_peers || s->phase != RNET_PHASE_RUNNING ||
+        s->host.now_ms || s->driver || s->idle_failed ||
+        s->transport.mode == RNET_TRANSPORT_NONE ||
+        s->transport.mode == RNET_TRANSPORT_EXTERNAL) return;
+    rnet_u8 hello[RNET_MAX_PACKET];
+    int len = rnet_proto_encode_hello_version(hello, sizeof(hello), s->cfg.protocol_magic,
+                  s->cfg.session_id, s->wire_slot, s->cfg.slot_count, s->delay,
+                  session_wire_version(s));
+    s->idle = rnet_idle_start(&s->transport, s->cfg.protocol_magic, s->cfg.session_id,
+                              hello, len);
+    if (!s->idle) {
+        s->idle_failed = 1;
+        fprintf(stderr, "recomp-net: rollback worker unavailable, using foreground networking\n");
+    } else {
+        fprintf(stderr, "recomp-net: rollback network worker active (peers=0x%x, silence floor=%u ms)\n",
+                (unsigned)s->rollback_peers, RNET_ROLLBACK_SILENCE_MS);
     }
 }
 
@@ -3781,9 +3837,9 @@ int rnet_session_send_bye(RNetSession *s)
         return -1;
     }
     /* Best-effort: send a few times so a single loss doesn't leave peer hanging. */
-    (void)rnet_transport_send(&s->transport, buf, (size_t)n);
-    (void)rnet_transport_send(&s->transport, buf, (size_t)n);
-    (void)rnet_transport_send(&s->transport, buf, (size_t)n);
+    (void)session_send(s, buf, (size_t)n);
+    (void)session_send(s, buf, (size_t)n);
+    (void)session_send(s, buf, (size_t)n);
     return 0;
 }
 
@@ -3800,6 +3856,9 @@ int rnet_session_peer_disconnected(const RNetSession *s, rnet_u64 timeout_ms)
     {
         return 1;
     }
+    if (s->idle && s->phase == RNET_PHASE_RUNNING)
+        return rnet_idle_disconnected(s->idle, s->peer_rx_ms, s->rollback_peers,
+                                      timeout_ms, rnet_os_monotonic_ms());
     if (timeout_ms == 0)
     {
         return 0;
@@ -5288,7 +5347,7 @@ int rnet_session_send_modset(RNetSession *s, const char *text)
     {
         return -1;
     }
-    rnet_transport_send(&s->transport, buf, (size_t)n);
+    session_send(s, buf, (size_t)n);
     return 0;
 }
 
@@ -5324,7 +5383,7 @@ int rnet_session_send_modset_ack(RNetSession *s, rnet_u8 status,
     {
         return -1;
     }
-    rnet_transport_send(&s->transport, buf, (size_t)n);
+    session_send(s, buf, (size_t)n);
     return 0;
 }
 
