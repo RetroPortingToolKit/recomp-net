@@ -33,6 +33,9 @@ struct RNetPacketPipe {
     rnet_u64 failure_ms;
     int writing;
     PipeQueue incoming,outgoing;
+    RNetPipeDepth *history;
+    unsigned samples, next, thresholds[2];
+    rnet_u64 last_period;
 };
 static void pipe_fail(RNetPacketPipe *p,LONG why,int writing) {
     /* CRITICAL_SECTION is recursive when called from the queue operations. */
@@ -54,6 +57,33 @@ RNetPacketPipeStats rnet_packet_pipe_stats(RNetPacketPipe *p) {
     LeaveCriticalSection(&p->lock);
     return stats;
 }
+size_t rnet_packet_pipe_history(RNetPacketPipe *p,RNetPipeDepth *out,size_t capacity) {
+    if(!p || !out || !p->history)return 0;
+    EnterCriticalSection(&p->lock);
+    size_t n=capacity<p->samples ? capacity : p->samples;
+    for(size_t i=0;i<n;i++)out[i]=p->history[(p->next+512-n+i)%512];
+    LeaveCriticalSection(&p->lock);
+    return n;
+}
+
+static void sample_depth(RNetPacketPipe *p,const PipeQueue *q) {
+    rnet_u64 now=GetTickCount64();
+    unsigned dir=q==&p->outgoing;
+    /* Count each upward power-of-two crossing once per period. A queue
+       bouncing between zero and one must not evict the last stall. */
+    int period=!p->samples || now-p->last_period>=100;
+    if(period) {
+        p->last_period=now;
+        p->thresholds[0]=p->thresholds[1]=0;
+    }
+    int power=(q->count & (q->count-1))==0;
+    if(!period && (!power || q->count<=p->thresholds[dir]))return;
+    if(power)p->thresholds[dir]=q->count;
+    RNetPipeDepth *row=&p->history[p->next];
+    row->ms=now;row->incoming=p->incoming.count;row->outgoing=p->outgoing.count;
+    p->next=(p->next+1)%512;
+    if(p->samples<512)++p->samples;
+}
 /* Both producers hold the pipe lock. If a full ring wraps, move its prefix
  * into the new half so its contents remain contiguous from first. */
 static void pipe_enqueue(RNetPacketPipe *p,PipeQueue *q,const rnet_u8 *bytes,size_t size) {
@@ -69,6 +99,7 @@ static void pipe_enqueue(RNetPacketPipe *p,PipeQueue *q,const rnet_u8 *bytes,siz
     packet->size=(rnet_u16)size;
     memcpy(packet->bytes,bytes,size);
     if(++q->count>q->peak)q->peak=q->count;
+    if(p->history)sample_depth(p,q);
 }
 int rnet_packet_pipe_error(const RNetPacketPipe *p) {
     return p ? (int)InterlockedCompareExchange((volatile LONG*)&p->error,0,0):RNET_PIPE_CLOSED;
@@ -140,7 +171,7 @@ static void pipe_destroy(RNetPacketPipe *p,int close_handles) {
     pipe_fail(p,RNET_PIPE_CLOSED,0);
     pipe_join(p->reader);pipe_join(p->writer);
     if(close_handles) {CloseHandle(p->input);CloseHandle(p->output);}
-    free(p->incoming.rows);free(p->outgoing.rows);
+    free(p->history);free(p->incoming.rows);free(p->outgoing.rows);
     CloseHandle(p->wake);DeleteCriticalSection(&p->lock);free(p);
 }
 int rnet_packet_pipe_available(void) {return 1;}
@@ -153,6 +184,10 @@ static RNetPacketPipe *pipe_open(uintptr_t input,uintptr_t output,rnet_u8 path,u
     p->input=in;p->output=out;p->path=path;InitializeCriticalSection(&p->lock);
     p->wake=CreateEventW(NULL,FALSE,FALSE,NULL);
     if(!p->wake) {DeleteCriticalSection(&p->lock);free(p);return NULL;}
+    if(limit>RNET_PACKET_PIPE_CAPACITY) {
+        p->history=calloc(512,sizeof(*p->history));
+        if(!p->history) {pipe_destroy(p,0);return NULL;}
+    }
     p->reader=(HANDLE)_beginthreadex(NULL,0,pipe_reader,p,0,NULL);
     if(p->reader)p->writer=(HANDLE)_beginthreadex(NULL,0,pipe_writer,p,0,NULL);
     if(!p->reader || !p->writer) {pipe_destroy(p,0);return NULL;}
@@ -193,6 +228,9 @@ int rnet_packet_pipe_recv(RNetPacketPipe *p,rnet_u8 *bytes,size_t capacity) {
 }
 #else
 int rnet_packet_pipe_available(void) {return 0;}
+size_t rnet_packet_pipe_history(RNetPacketPipe *p,RNetPipeDepth *out,size_t capacity) {
+    (void)p;(void)out;(void)capacity;return 0;
+}
 RNetPacketPipe *rnet_packet_pipe_open(uintptr_t in,uintptr_t out,rnet_u8 path) {
     (void)in;(void)out;(void)path;return NULL;
 }
