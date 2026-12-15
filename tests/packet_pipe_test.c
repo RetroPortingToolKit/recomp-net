@@ -112,6 +112,23 @@ int main(int argc,char **argv) {
         assert(receive(pipe,bytes,sizeof(bytes),NULL)==4 && !memcmp(bytes,"done",4));
         rnet_packet_pipe_close(pipe);return 0;
     }
+    /* Buffered mode must finish the in-flight write and preserve queued
+       frames even if the far reader only runs after the sender closes. */
+    HANDLE a,b,c,d;
+    assert(CreatePipe(&a,&b,NULL,0)&&CreatePipe(&c,&d,NULL,0));
+    RNetPacketPipe *tx=rnet_packet_pipe_open_buffered((uintptr_t)c,(uintptr_t)b,1);
+    RNetPacketPipe *rx=rnet_packet_pipe_open_buffered((uintptr_t)a,(uintptr_t)d,1);
+    assert(tx&&rx);
+    assert(!rnet_packet_pipe_link_lost(tx,2));
+    for(rnet_u8 i=1;i<=3;i++)assert(rnet_packet_pipe_send(tx,&i,1)==1);
+    rnet_packet_pipe_close(tx);
+    while(!rnet_packet_pipe_error(rx))Sleep(1);
+    assert(rnet_packet_pipe_os_error(rx)==ERROR_BROKEN_PIPE);
+    assert(rnet_packet_pipe_lost_mask(rx)==4);
+    rnet_u8 value=0;
+    for(int i=1;i<=3;i++)assert(rnet_packet_pipe_recv(rx,&value,1)==1 && value==i);
+    assert(rnet_packet_pipe_recv(rx,&value,1)==-1);
+    rnet_packet_pipe_close(rx);
     assert(rnet_packet_pipe_available());framing();process_roundtrip();
 #else
     (void)argc;(void)argv;assert(!rnet_packet_pipe_available());
