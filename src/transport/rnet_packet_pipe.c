@@ -32,17 +32,19 @@ struct RNetPacketPipe {
     unsigned limit;
     rnet_u64 failure_ms;
     int writing, in_flight;
+    unsigned os_error;
     PipeQueue incoming,outgoing;
     RNetPipeDepth *history;
     unsigned samples, next, thresholds[2];
     rnet_u64 last_period;
 };
 static void pipe_fail(RNetPacketPipe *p,LONG why,int writing) {
+    DWORD os_error=why==RNET_PIPE_IO ? GetLastError() : 0;
     /* CRITICAL_SECTION is recursive when called from the queue operations. */
     EnterCriticalSection(&p->lock);
     if(!p->error) {
         p->failure_ms=GetTickCount64();
-        p->writing=writing;
+        p->writing=writing;p->os_error=os_error;
         InterlockedExchange(&p->error,why);
     }
     LeaveCriticalSection(&p->lock);
@@ -103,6 +105,13 @@ static void pipe_enqueue(RNetPacketPipe *p,PipeQueue *q,const rnet_u8 *bytes,siz
 }
 int rnet_packet_pipe_error(const RNetPacketPipe *p) {
     return p ? (int)InterlockedCompareExchange((volatile LONG*)&p->error,0,0):RNET_PIPE_CLOSED;
+}
+unsigned rnet_packet_pipe_os_error(RNetPacketPipe *p) {
+    if(!p)return 0;
+    EnterCriticalSection(&p->lock);
+    unsigned code=p->os_error;
+    LeaveCriticalSection(&p->lock);
+    return code;
 }
 static int pipe_read(RNetPacketPipe *p,void *bytes,DWORD size) {
     rnet_u8 *cursor=bytes;
@@ -250,6 +259,7 @@ int rnet_packet_pipe_recv(RNetPacketPipe *p,rnet_u8 *bytes,size_t capacity) {
 }
 #else
 int rnet_packet_pipe_available(void) {return 0;}
+unsigned rnet_packet_pipe_os_error(RNetPacketPipe *p) {(void)p;return 0;}
 size_t rnet_packet_pipe_history(RNetPacketPipe *p,RNetPipeDepth *out,size_t capacity) {
     (void)p;(void)out;(void)capacity;return 0;
 }
@@ -283,4 +293,9 @@ RNetPacketTransport rnet_packet_pipe_transport(RNetPacketPipe *p) {
     if(p)transport.path=p->path;
 #endif
     return transport;
+}
+
+const char *rnet_packet_pipe_os_reason(unsigned error) {
+    return (error==109 || error==232 || error==233) ? "peer closed" :
+           error ? "system error" : "no system error";
 }

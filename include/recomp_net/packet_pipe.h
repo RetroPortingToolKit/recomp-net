@@ -41,6 +41,9 @@ RNetPacketPipeStats rnet_packet_pipe_stats(RNetPacketPipe *pipe);
 typedef struct RNetPipeDepth { rnet_u64 ms; unsigned incoming, outgoing; } RNetPipeDepth;
 /* Oldest to newest of the most recent capacity samples, buffered endpoints only. */
 size_t rnet_packet_pipe_history(RNetPacketPipe *pipe,RNetPipeDepth *out,size_t capacity);
+/* Kept separate to preserve the original by-value stats ABI. */
+unsigned rnet_packet_pipe_os_error(RNetPacketPipe *pipe);
+const char *rnet_packet_pipe_os_reason(unsigned error);
 void rnet_packet_pipe_close(RNetPacketPipe *pipe);
 RNetPacketTransport rnet_packet_pipe_transport(RNetPacketPipe *pipe);
 int rnet_packet_pipe_send(RNetPacketPipe *pipe,const rnet_u8 *bytes,size_t size);
