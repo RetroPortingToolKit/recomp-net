@@ -1,4 +1,5 @@
 #include "recomp_net/recomp_net.h"
+#include "rnet_driver_internal.h"
 #include "recomp_net/startup_profiles.h"
 
 #include "ice/rnet_ice_internal.h"
@@ -114,6 +115,8 @@ struct RNetSession
     RNetConfig cfg;
     RNetHostVTable host;
     RNetTransport transport;
+    RNetDriverCounters *driver;
+    int delay_mismatch_logged;
     RNetIceAgent *ice;
     /* ICE hub (host-as-relay): one agent per guest seat in ice_hub_mask. */
     RNetIceAgent *ice_hub[RNET_MAX_SLOTS];
@@ -901,14 +904,13 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
                 }
                 else if (s->sim_tick > 0)
                 {
-                    static int delay_mismatch_logged;
-                    if (!delay_mismatch_logged)
+                    if (!s->delay_mismatch_logged)
                     {
                         fprintf(stderr,
                                 "recomp-net: HELLO delay mismatch local=%u peer=%u "
                                 "after RUNNING — not adopting\n",
                                 (unsigned)s->delay, (unsigned)hello_delay);
-                        delay_mismatch_logged = 1;
+                        s->delay_mismatch_logged = 1;
                     }
                 }
             }
@@ -1411,6 +1413,7 @@ static void send_raw_epoch(RNetSession *s, const rnet_u8 *buf, int len, rnet_u16
     {
         return;
     }
+    if (s->driver) ++s->driver->tx;
     (void)rnet_transport_send(&s->transport, buf, (size_t)len);
 }
 static void send_raw(RNetSession *s, const rnet_u8 *buf, int len)
@@ -1462,6 +1465,7 @@ static void pump_recv(RNetSession *s)
             handle_decoded(s, &pkt);
         }
     }
+    if (s->driver) s->driver->full = guard < 0;
 }
 
 static int state_rx_any_active(const RNetSession *s)
@@ -5350,4 +5354,27 @@ int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through)
     s->rb_resolved_tail = (s->rb_resolved_tail + 1) % RNET_RB_CTRL_QUEUE;
     s->rb_resolved_count--;
     return 1;
+}
+
+int rnet_driver_bind(RNetSession *s,RNetDriverCounters *c) {
+    if (!s || (c && (s->driver || s->transport.mode!=RNET_TRANSPORT_EXTERNAL ||
+                     s->host.now_ms || s->host.on_signal || s->local_inputs))) return 0;
+    s->driver=c;
+    return 1;
+}
+
+RNetDriverStatus rnet_driver_snapshot(RNetSession *s,rnet_u64 timeout) {
+    RNetDriverStatus st={0};
+    st.phase=s->phase;
+    st.tick=s->sim_tick;
+    st.rx=s->packets_rx;
+    st.tx=s->driver->tx;
+    st.running=rnet_session_is_running(s);
+    st.profiles=rnet_session_profiles_status(s,&st.profile,&st.transcript);
+    st.failed=rnet_session_transport_failed(s);
+    st.desync=rnet_session_input_desync(s,&st.desync_tick,&st.local_hash,&st.remote_hash);
+    st.mismatch=rnet_session_peer_wire_version_mismatch(s);
+    st.gone=rnet_session_peer_gone_mask(s);
+    st.silent=rnet_session_disconnected_peers(s,timeout)&~st.gone;
+    return st;
 }

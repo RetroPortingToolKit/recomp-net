@@ -56,6 +56,7 @@ set(RNET_CORE_SOURCES
   src/transport/rnet_transport.c
   src/transport/rnet_packet_pipe.c
   src/session/rnet_session.c
+  src/session/rnet_session_driver.c
   src/chat/rnet_chat_filter.c
   src/chat/rnet_chat_report.c
   src/auth/rnet_auth.c
@@ -98,6 +99,9 @@ endif()
 
 if(WIN32)
   target_link_libraries(recomp_net PUBLIC ws2_32 iphlpapi bcrypt shell32)
+elseif(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(recomp_net PUBLIC Threads::Threads)
 endif()
 
 if(RNET_ENABLE_ICE)

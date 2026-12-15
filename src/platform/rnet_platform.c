@@ -21,8 +21,7 @@
 #include <windows.h>
 
 static int s_wsa_started;
-static LARGE_INTEGER s_win_monotonic_freq;
-static int s_win_monotonic_freq_init;
+
 static HANDLE s_win_sleep_timer;
 static int s_win_sleep_timer_init;
 
@@ -158,15 +157,8 @@ rnet_u64 rnet_os_monotonic_ms(void)
 {
     LARGE_INTEGER counter;
 
-    if (s_win_monotonic_freq_init == 0)
-    {
-        if (QueryPerformanceFrequency(&s_win_monotonic_freq) == 0)
-        {
-            s_win_monotonic_freq.QuadPart = 0;
-        }
-        s_win_monotonic_freq_init = 1;
-    }
-    if (s_win_monotonic_freq.QuadPart == 0)
+    LARGE_INTEGER freq;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0)
     {
         return (rnet_u64)GetTickCount64();
     }
@@ -174,7 +166,7 @@ rnet_u64 rnet_os_monotonic_ms(void)
     {
         return (rnet_u64)GetTickCount64();
     }
-    return (rnet_u64)((counter.QuadPart * 1000ULL) / (rnet_u64)s_win_monotonic_freq.QuadPart);
+    return (rnet_u64)((counter.QuadPart * 1000ULL) / (rnet_u64)freq.QuadPart);
 }
 
 void rnet_os_sleep_micros(unsigned usec)
