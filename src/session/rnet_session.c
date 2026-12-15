@@ -376,6 +376,21 @@ const char *rnet_admit_stall_name(RNetAdmitStall reason)
     }
 }
 
+static rnet_u64 retry_interval(const RNetSession *s,rnet_u64 now,rnet_u64 base)
+{
+    if (!s->driver || !s->driver->stalled || now < s->driver->stalled) return base;
+    rnet_u64 age=now-s->driver->stalled;
+    return age<50 ? base : (age<250 ? 25 : 100);
+}
+
+static void received_new(RNetSession *s,rnet_u8 slot)
+{
+    if (s->driver && (s->driver->awaited & (1u<<slot))) {
+        s->driver->stalled=0;
+        s->driver->awaited=0;
+    }
+}
+
 static void note_admit_stall(RNetSession *s, RNetAdmitStall reason)
 {
     rnet_u64 now;
@@ -386,6 +401,20 @@ static void note_admit_stall(RNetSession *s, RNetAdmitStall reason)
         s->stall_streaks++;
     s->consecutive_stalls++;
     now = session_now(s);
+    if (s->driver && s->driver->backoff &&
+        (reason==RNET_ADMIT_WAIT_REMOTE_INPUT || reason==RNET_ADMIT_WAIT_CONFIRM)) {
+        const rnet_u32 tick=s->sim_tick, index=tick%RNET_HISTORY_LENGTH;
+        s->driver->awaited=0;
+        for (rnet_u8 slot=0;slot<s->cfg.slot_count;++slot) {
+            if (slot==s->cfg.local_slot || !rnet_config_slot_occupied(&s->cfg,slot)) continue;
+            RNetInputSample sample;
+            int missing=reason==RNET_ADMIT_WAIT_REMOTE_INPUT ?
+                !rnet_ring_get(&s->remote_rings[slot],tick,&sample) :
+                (!s->peer_history_valid[index][slot] || s->peer_history_tick[index][slot]!=tick);
+            if (missing) s->driver->awaited |= 1u<<slot;
+        }
+        if (!s->driver->stalled) s->driver->stalled=now ? now : 1;
+    }
     if (s->stall_started_ms == 0)
         s->stall_started_ms = now ? now : 1;
     s->last_admit_wait_ms = (rnet_u32)(now - s->stall_started_ms);
@@ -407,6 +436,7 @@ static void note_admit_ok(RNetSession *s)
     } else {
         s->last_admit_wait_ms = 0;
     }
+    if (s->driver) {s->driver->stalled=0;s->driver->awaited=0;}
     s->last_stall = RNET_ADMIT_OK;
     s->consecutive_stalls = 0;
     s->admit_ok_count++;
@@ -767,6 +797,7 @@ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame
         memcpy(sample.bytes, frame->bytes, frame->size);
     }
     sample.valid = 1;
+    received_new(s,slot);
     rnet_ring_store(&s->remote_rings[slot], &sample);
     if (s->cfg.slot_count > 2 || s->local_inputs)
     {
@@ -1005,6 +1036,9 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         if (pkt->local_slot < s->cfg.slot_count)
         {
             rnet_u32 index = pkt->confirm_sim_tick % RNET_HISTORY_LENGTH;
+            if (!s->peer_history_valid[index][pkt->local_slot] ||
+                s->peer_history_tick[index][pkt->local_slot]!=pkt->confirm_sim_tick)
+                received_new(s,pkt->local_slot);
             s->peer_history_tick[index][pkt->local_slot] = pkt->confirm_sim_tick;
             s->peer_history_hash[index][pkt->local_slot] = pkt->confirm_hash;
             s->peer_history_valid[index][pkt->local_slot] = 1;
@@ -2541,7 +2575,7 @@ static void send_input_bundle(RNetSession *s)
     /* A new future tip is latency-sensitive and sends immediately. Repeated
      * pumps for the same tip are reliability retransmits, not new data. */
     if (s->last_input_tip_valid && s->last_input_tip == tip &&
-        now - s->last_input_ms < 8ULL)
+        now - s->last_input_ms < retry_interval(s,now,8))
     {
         return;
     }
@@ -2757,7 +2791,7 @@ static int prepare_wire_confirm(RNetSession *s, rnet_u32 wire, int force_send)
 
     now = session_now(s);
     if (force_send || s->confirm_last_sent_ms[index] == 0 ||
-        now - s->confirm_last_sent_ms[index] >= 4ULL)
+        now - s->confirm_last_sent_ms[index] >= retry_interval(s,now,4))
         send_input_confirm_tick(s, wire, hash);
     return 1;
 }
@@ -2811,7 +2845,7 @@ static void refresh_confirm_window(RNetSession *s, rnet_u32 play_wire, rnet_u32 
         if (s->published_valid[index] && s->published_tick[index] == w)
         {
             if (s->confirm_last_sent_ms[index] == 0 ||
-                now - s->confirm_last_sent_ms[index] >= 4ULL)
+                now - s->confirm_last_sent_ms[index] >= retry_interval(s,now,4))
                 send_input_confirm_tick(s, w, s->published_hash[index]);
         }
         else
@@ -5370,7 +5404,7 @@ RNetDriverStatus rnet_driver_snapshot(RNetSession *s,rnet_u64 timeout) {
     st.rx=s->packets_rx;
     st.tx=s->driver->tx;
     st.running=rnet_session_is_running(s);
-    st.profiles=rnet_session_profiles_status(s,&st.profile,&st.transcript);
+    st.profiles=s->profiles.active ? rnet_session_profiles_status(s,&st.profile,&st.transcript) : 1;
     st.failed=rnet_session_transport_failed(s);
     st.desync=rnet_session_input_desync(s,&st.desync_tick,&st.local_hash,&st.remote_hash);
     st.mismatch=rnet_session_peer_wire_version_mismatch(s);
