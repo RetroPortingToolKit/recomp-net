@@ -19,13 +19,25 @@ extern "C" {
 typedef struct RNetPacketPipe RNetPacketPipe;
 enum RNetPacketPipeError {
     RNET_PIPE_OK=0, RNET_PIPE_CLOSED=1, RNET_PIPE_IO=2,
-    RNET_PIPE_FRAME=3, RNET_PIPE_OVERFLOW=4
+    RNET_PIPE_FRAME=3, RNET_PIPE_OVERFLOW=4, RNET_PIPE_MEMORY=5
 };
 int rnet_packet_pipe_available(void);
 /* Takes ownership of both handles only on success. Clears their inheritance
  * flags in this process. path is the actual selected external path (0..3). */
 RNetPacketPipe *rnet_packet_pipe_open(uintptr_t read_handle, uintptr_t write_handle,
                                     rnet_u8 path);
+/* Same ownership and failure contract, for matches which pause during loads.
+ * Both FIFOs grow on demand from 256 up to 65536 datagrams each. No packet
+ * is discarded to make space. The ordinary open retains the 256-entry limit. */
+RNetPacketPipe *rnet_packet_pipe_open_buffered(uintptr_t read_handle, uintptr_t write_handle,
+                                             rnet_u8 path);
+typedef struct RNetPacketPipeStats {
+    unsigned peak_in, peak_out;
+    rnet_u64 failure_ms; /* local monotonic clock, zero until the first failure */
+    int error;
+    int writing; /* nonzero for the outbound direction */
+} RNetPacketPipeStats;
+RNetPacketPipeStats rnet_packet_pipe_stats(RNetPacketPipe *pipe);
 void rnet_packet_pipe_close(RNetPacketPipe *pipe);
 RNetPacketTransport rnet_packet_pipe_transport(RNetPacketPipe *pipe);
 int rnet_packet_pipe_send(RNetPacketPipe *pipe,const rnet_u8 *bytes,size_t size);

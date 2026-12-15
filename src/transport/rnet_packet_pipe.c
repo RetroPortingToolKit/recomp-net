@@ -21,19 +21,54 @@ int rnet_packet_source_valid(const rnet_u8 *bytes,size_t size,rnet_u32 magic,
 
 typedef struct PipePacket {rnet_u16 size;rnet_u8 bytes[RNET_PACKET_PIPE_MAX];} PipePacket;
 typedef struct PipeQueue {
-    PipePacket rows[RNET_PACKET_PIPE_CAPACITY];
-    unsigned first,count;
+    PipePacket *rows;
+    unsigned first,count,capacity,peak;
 } PipeQueue;
 struct RNetPacketPipe {
     HANDLE input,output,reader,writer,wake;
     CRITICAL_SECTION lock;
     volatile LONG error;
     rnet_u8 path;
+    unsigned limit;
+    rnet_u64 failure_ms;
+    int writing;
     PipeQueue incoming,outgoing;
 };
-static void pipe_fail(RNetPacketPipe *p,LONG why) {
-    InterlockedCompareExchange(&p->error,why,RNET_PIPE_OK);
+static void pipe_fail(RNetPacketPipe *p,LONG why,int writing) {
+    /* CRITICAL_SECTION is recursive when called from the queue operations. */
+    EnterCriticalSection(&p->lock);
+    if(!p->error) {
+        p->failure_ms=GetTickCount64();
+        p->writing=writing;
+        InterlockedExchange(&p->error,why);
+    }
+    LeaveCriticalSection(&p->lock);
     SetEvent(p->wake);
+}
+RNetPacketPipeStats rnet_packet_pipe_stats(RNetPacketPipe *p) {
+    RNetPacketPipeStats stats={0};
+    if(!p)return stats;
+    EnterCriticalSection(&p->lock);
+    stats.peak_in=p->incoming.peak;stats.peak_out=p->outgoing.peak;
+    stats.failure_ms=p->failure_ms;stats.writing=p->writing;stats.error=p->error;
+    LeaveCriticalSection(&p->lock);
+    return stats;
+}
+/* Both producers hold the pipe lock. If a full ring wraps, move its prefix
+ * into the new half so its contents remain contiguous from first. */
+static void pipe_enqueue(RNetPacketPipe *p,PipeQueue *q,const rnet_u8 *bytes,size_t size) {
+    if(q->count==q->capacity) {
+        if(q->capacity==p->limit) {pipe_fail(p,RNET_PIPE_OVERFLOW,q==&p->outgoing);return;}
+        unsigned next=q->capacity ? q->capacity*2 : RNET_PACKET_PIPE_CAPACITY;
+        PipePacket *rows=realloc(q->rows,next*sizeof(*rows));
+        if(!rows) {pipe_fail(p,RNET_PIPE_MEMORY,q==&p->outgoing);return;}
+        if(q->first)memcpy(rows+q->capacity,rows,q->first*sizeof(*rows));
+        q->rows=rows;q->capacity=next;
+    }
+    PipePacket *packet=&q->rows[(q->first+q->count)%q->capacity];
+    packet->size=(rnet_u16)size;
+    memcpy(packet->bytes,bytes,size);
+    if(++q->count>q->peak)q->peak=q->count;
 }
 int rnet_packet_pipe_error(const RNetPacketPipe *p) {
     return p ? (int)InterlockedCompareExchange((volatile LONG*)&p->error,0,0):RNET_PIPE_CLOSED;
@@ -43,7 +78,7 @@ static int pipe_read(RNetPacketPipe *p,void *bytes,DWORD size) {
     while(size && !rnet_packet_pipe_error(p)) {
         DWORD got=0;
         if(!ReadFile(p->input,cursor,size,&got,NULL) || !got) {
-            pipe_fail(p,RNET_PIPE_IO);return 0;
+            pipe_fail(p,RNET_PIPE_IO,0);return 0;
         }
         cursor+=got;size-=got;
     }
@@ -54,7 +89,7 @@ static int pipe_write(RNetPacketPipe *p,const void *bytes,DWORD size) {
     while(size && !rnet_packet_pipe_error(p)) {
         DWORD sent=0;
         if(!WriteFile(p->output,cursor,size,&sent,NULL) || !sent) {
-            pipe_fail(p,RNET_PIPE_IO);return 0;
+            pipe_fail(p,RNET_PIPE_IO,1);return 0;
         }
         cursor+=sent;size-=sent;
     }
@@ -67,15 +102,10 @@ static unsigned __stdcall pipe_reader(void *user) {
         if(!pipe_read(p,header,sizeof(header)))break;
         packet.size=(rnet_u16)(((rnet_u16)header[4]<<8)|header[5]);
         if(memcmp(header,"RNP1",4) || header[6] || header[7] || !packet.size ||
-           packet.size>RNET_PACKET_PIPE_MAX) {pipe_fail(p,RNET_PIPE_FRAME);break;}
+           packet.size>RNET_PACKET_PIPE_MAX) {pipe_fail(p,RNET_PIPE_FRAME,0);break;}
         if(!pipe_read(p,packet.bytes,packet.size))break;
         EnterCriticalSection(&p->lock);
-        if(p->incoming.count==RNET_PACKET_PIPE_CAPACITY)pipe_fail(p,RNET_PIPE_OVERFLOW);
-        else {
-            PipePacket *to=&p->incoming.rows[(p->incoming.first+p->incoming.count)%RNET_PACKET_PIPE_CAPACITY];
-            to->size=packet.size;memcpy(to->bytes,packet.bytes,packet.size);
-            ++p->incoming.count;
-        }
+        pipe_enqueue(p,&p->incoming,packet.bytes,packet.size);
         LeaveCriticalSection(&p->lock);
     }
     return 0;
@@ -88,7 +118,7 @@ static unsigned __stdcall pipe_writer(void *user) {
         if(p->outgoing.count) {
             const PipePacket *from=&p->outgoing.rows[p->outgoing.first];
             packet.size=from->size;memcpy(packet.bytes,from->bytes,packet.size);have=1;
-            p->outgoing.first=(p->outgoing.first+1)%RNET_PACKET_PIPE_CAPACITY;--p->outgoing.count;
+            p->outgoing.first=(p->outgoing.first+1)%p->outgoing.capacity;--p->outgoing.count;
         }
         LeaveCriticalSection(&p->lock);
         if(!have) {WaitForSingleObject(p->wake,INFINITE);continue;}
@@ -107,17 +137,19 @@ static void pipe_join(HANDLE thread) {
     CloseHandle(thread);
 }
 static void pipe_destroy(RNetPacketPipe *p,int close_handles) {
-    pipe_fail(p,RNET_PIPE_CLOSED);
+    pipe_fail(p,RNET_PIPE_CLOSED,0);
     pipe_join(p->reader);pipe_join(p->writer);
     if(close_handles) {CloseHandle(p->input);CloseHandle(p->output);}
+    free(p->incoming.rows);free(p->outgoing.rows);
     CloseHandle(p->wake);DeleteCriticalSection(&p->lock);free(p);
 }
 int rnet_packet_pipe_available(void) {return 1;}
-RNetPacketPipe *rnet_packet_pipe_open(uintptr_t input,uintptr_t output,rnet_u8 path) {
+static RNetPacketPipe *pipe_open(uintptr_t input,uintptr_t output,rnet_u8 path,unsigned limit) {
     HANDLE in=(HANDLE)input,out=(HANDLE)output;
     if(!in || !out || in==out || in==INVALID_HANDLE_VALUE || out==INVALID_HANDLE_VALUE || path>3 ||
        GetFileType(in)!=FILE_TYPE_PIPE || GetFileType(out)!=FILE_TYPE_PIPE)return NULL;
     RNetPacketPipe *p=calloc(1,sizeof(*p));if(!p)return NULL;
+    p->limit=limit;
     p->input=in;p->output=out;p->path=path;InitializeCriticalSection(&p->lock);
     p->wake=CreateEventW(NULL,FALSE,FALSE,NULL);
     if(!p->wake) {DeleteCriticalSection(&p->lock);free(p);return NULL;}
@@ -129,16 +161,18 @@ RNetPacketPipe *rnet_packet_pipe_open(uintptr_t input,uintptr_t output,rnet_u8 p
     }
     return p;
 }
+RNetPacketPipe *rnet_packet_pipe_open(uintptr_t in,uintptr_t out,rnet_u8 path) {
+    return pipe_open(in,out,path,RNET_PACKET_PIPE_CAPACITY);
+}
+RNetPacketPipe *rnet_packet_pipe_open_buffered(uintptr_t in,uintptr_t out,rnet_u8 path) {
+    return pipe_open(in,out,path,65536u);
+}
 void rnet_packet_pipe_close(RNetPacketPipe *p) {if(p)pipe_destroy(p,1);}
 int rnet_packet_pipe_send(RNetPacketPipe *p,const rnet_u8 *bytes,size_t size) {
     if(!p || rnet_packet_pipe_error(p))return -1;
-    if(!bytes || !size || size>RNET_PACKET_PIPE_MAX) {pipe_fail(p,RNET_PIPE_FRAME);return -1;}
+    if(!bytes || !size || size>RNET_PACKET_PIPE_MAX) {pipe_fail(p,RNET_PIPE_FRAME,1);return -1;}
     EnterCriticalSection(&p->lock);
-    if(p->outgoing.count==RNET_PACKET_PIPE_CAPACITY)pipe_fail(p,RNET_PIPE_OVERFLOW);
-    else {
-        PipePacket *packet=&p->outgoing.rows[(p->outgoing.first+p->outgoing.count)%RNET_PACKET_PIPE_CAPACITY];
-        packet->size=(rnet_u16)size;memcpy(packet->bytes,bytes,size);++p->outgoing.count;
-    }
+    pipe_enqueue(p,&p->outgoing,bytes,size);
     LeaveCriticalSection(&p->lock);SetEvent(p->wake);
     return rnet_packet_pipe_error(p)?-1:(int)size;
 }
@@ -148,10 +182,10 @@ int rnet_packet_pipe_recv(RNetPacketPipe *p,rnet_u8 *bytes,size_t capacity) {
     EnterCriticalSection(&p->lock);
     if(p->incoming.count) {
         const PipePacket *packet=&p->incoming.rows[p->incoming.first];
-        if(!bytes || capacity<packet->size)pipe_fail(p,RNET_PIPE_FRAME);
+        if(!bytes || capacity<packet->size)pipe_fail(p,RNET_PIPE_FRAME,0);
         else {
             memcpy(bytes,packet->bytes,packet->size);result=packet->size;
-            p->incoming.first=(p->incoming.first+1)%RNET_PACKET_PIPE_CAPACITY;--p->incoming.count;
+            p->incoming.first=(p->incoming.first+1)%p->incoming.capacity;--p->incoming.count;
         }
     }
     LeaveCriticalSection(&p->lock);
@@ -161,6 +195,12 @@ int rnet_packet_pipe_recv(RNetPacketPipe *p,rnet_u8 *bytes,size_t capacity) {
 int rnet_packet_pipe_available(void) {return 0;}
 RNetPacketPipe *rnet_packet_pipe_open(uintptr_t in,uintptr_t out,rnet_u8 path) {
     (void)in;(void)out;(void)path;return NULL;
+}
+RNetPacketPipe *rnet_packet_pipe_open_buffered(uintptr_t in,uintptr_t out,rnet_u8 path) {
+    return rnet_packet_pipe_open(in,out,path);
+}
+RNetPacketPipeStats rnet_packet_pipe_stats(RNetPacketPipe *p) {
+    RNetPacketPipeStats stats={0};(void)p;return stats;
 }
 void rnet_packet_pipe_close(RNetPacketPipe *p) {(void)p;}
 int rnet_packet_pipe_error(const RNetPacketPipe *p) {(void)p;return RNET_PIPE_CLOSED;}
