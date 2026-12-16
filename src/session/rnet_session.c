@@ -118,6 +118,7 @@ struct RNetSession
     RNetDriverCounters *driver;
     RNetSessionDriver *idle;
     rnet_u32 rollback_peers;
+    int local_worker;
     int idle_failed;
     int delay_mismatch_logged;
     RNetIceAgent *ice;
@@ -3475,7 +3476,22 @@ void rnet_session_manage_rollback(RNetSession *s, rnet_u32 peers)
     s->rollback_peers = peers;
 }
 
-/* Only the built-in transports can be handed off. A custom session clock
+int rnet_local_enable_packet_worker(RNetSession *s)
+{
+    if (!s || !s->local_inputs || s->host.now_ms || s->host.on_signal ||
+        s->idle || s->driver || s->sim_tick || s->transport.mode == RNET_TRANSPORT_NONE)
+        return 0;
+    rnet_u32 peers = 0;
+    for (rnet_u32 i = 0; i < s->cfg.slot_count; ++i)
+        if (i != s->cfg.local_slot && rnet_config_slot_occupied(&s->cfg,i))
+            peers |= 1u << i;
+    if (!peers) return 0;
+    s->local_worker = 1;
+    rnet_session_manage_rollback(s, peers);
+    return 1;
+}
+
+/* External transports require explicit consent. A custom session clock
  * is caller-owned (for example a deterministic playback or a unit test).
  * Start after negotiation, so the peer addresses and wire version are final. */
 void rnet_session_pump(RNetSession *s)
@@ -3487,7 +3503,7 @@ void rnet_session_pump(RNetSession *s)
     if (s->idle || !s->rollback_peers || s->phase != RNET_PHASE_RUNNING ||
         s->host.now_ms || s->driver || s->idle_failed ||
         s->transport.mode == RNET_TRANSPORT_NONE ||
-        s->transport.mode == RNET_TRANSPORT_EXTERNAL) return;
+        (s->transport.mode == RNET_TRANSPORT_EXTERNAL && !s->local_worker)) return;
     rnet_u8 hello[RNET_MAX_PACKET];
     int len = rnet_proto_encode_hello_version(hello, sizeof(hello), s->cfg.protocol_magic,
                   s->cfg.session_id, s->wire_slot, s->cfg.slot_count, s->delay,

@@ -76,6 +76,11 @@ typedef struct RNetLocalControlState {
 /* Startup is immutable and uses the existing capability agreement. Both modes
  * must call this BEFORE transport start; qualification retains build/content identity.
  * A mode disagreement refuses startup instead of falling back. */
+/* Opt a local-correction session into background packet service while the
+ * simulation is parked. Call after starting the transport and before the
+ * first pump. External packet callbacks must be nonblocking and safe to call
+ * on either thread (serialized). The worker never calls game callbacks. */
+int rnet_local_enable_packet_worker(RNetSession *);
 int rnet_experiment_profiles_begin(RNetSession *, rnet_u32 qualification,
                                    const RNetProfileCaps *, RNetSyncMode mode);
 int rnet_experiment_profiles_begin_full(RNetSession *,rnet_u32 qualification,
